@@ -3202,8 +3202,10 @@ def _stream_rank(entry):
         or "watch multi quality" in name
     )
     is_hc = "[hubcloud]" in name
-    is_direct = any(tag in name for tag in (
-        "[hubcloud]", "[dlbeta]", "[mega]", "[mediafire]"))
+    is_dlb = "[dlbeta]" in name
+    is_mf = "[mediafire]" in name
+    is_mg = "[mega]" in name
+    is_direct = is_hc or is_dlb or is_mf or is_mg
 
     description = str(entry.get("description") or "")
     studio_match = re.search(
@@ -3229,7 +3231,20 @@ def _stream_rank(entry):
             studio_key):
         is_named_dub = False
 
-    provider_rank = 0 if is_mq else (1 if (is_hc or is_direct) else 9)
+    # Provider priority: mq first (unchanged), then HubCloud, DLBeta,
+    # MediaFire, Mega. Unlisted providers stay last.
+    if is_mq:
+        provider_rank = 0
+    elif is_hc:
+        provider_rank = 1
+    elif is_dlb:
+        provider_rank = 2
+    elif is_mf:
+        provider_rank = 3
+    elif is_mg:
+        provider_rank = 4
+    else:
+        provider_rank = 9
     preferred_group = 0 if preferred_rank is not None else 1
 
     if preferred_rank is not None:

@@ -8,3 +8,6 @@ hub_pages.jsonl
 episode_streams.jsonl
 crawl_state.json
 parse_done.json
+
+.freebuff/
+raretoons-project.zip
