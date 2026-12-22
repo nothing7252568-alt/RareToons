@@ -138,6 +138,7 @@ def _start_early_listener():
     global _early_httpd
 
     class _Early(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         def log_message(self, *a):
             pass
 
@@ -4432,6 +4433,7 @@ def _diagnose_upstream():
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "RareToonsAddon/2.34.8"
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
         # Keep-alive pings arrive every few minutes; don't drown the real log.
@@ -5687,7 +5689,11 @@ def main():
     print(f"[addon] latency budget: {LIST_BUDGET:.1f}s per /stream",
           flush=True)
     _stop_early_listener()              # free the port for the real server
-    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    class _ThreadedHTTPServer(ThreadingHTTPServer):
+        request_queue_size = 128
+        daemon_threads = True
+    httpd = _ThreadedHTTPServer((HOST, PORT), Handler)
+    httpd.daemon_threads = True
     httpd.daemon_threads = True
     _READY.set()                        # waiting requests get their 307 now
     if INDEX_AUTO_REFRESH:

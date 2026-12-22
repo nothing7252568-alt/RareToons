@@ -651,9 +651,16 @@ def _send_upstream(handler, upstream, filename):
     if getattr(handler, "_is_head", False):
         return
     try:
+        first = True
         for chunk in upstream.iter_content(_HC_CHUNK):
             if chunk:
                 handler.wfile.write(chunk)
+                if first:
+                    try:
+                        handler.wfile.flush()
+                    except Exception:
+                        pass
+                    first = False
     except (BrokenPipeError, ConnectionResetError):
         pass
 
@@ -669,12 +676,19 @@ def _pump_continuation(handler, url, next_offset, end):
         if resp.status_code == 200 and next_offset > 0:
             return                     # origin ignored the Range: stop cleanly
         remaining = end - next_offset + 1
+        first = True
         for chunk in resp.iter_content(_HC_CHUNK):
             if not chunk:
                 continue
             if len(chunk) > remaining:
                 chunk = chunk[:remaining]
             handler.wfile.write(chunk)
+            if first:
+                try:
+                    handler.wfile.flush()
+                except Exception:
+                    pass
+                first = False
             remaining -= len(chunk)
             if remaining <= 0:
                 break
@@ -736,6 +750,10 @@ def _serve_prefix(handler, zipper, rng):
     try:
         first_end = min(end + 1, len(data))
         handler.wfile.write(data[start:first_end])
+        try:
+            handler.wfile.flush()
+        except Exception:
+            pass
         if end + 1 > len(data):
             _pump_continuation(handler, entry["url"], len(data), end)
     except (BrokenPipeError, ConnectionResetError):

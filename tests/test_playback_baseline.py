@@ -582,7 +582,8 @@ class PlaybackBaselineTests(unittest.TestCase):
 
         zipper = "https://animetoonhindi.com/zipper/?url=mega-test"
         with patch.object(mega_stream, "resolve_info", return_value=info), \
-             patch.object(mega_stream.requests, "get", side_effect=fake_get):
+             patch.object(mega_stream, "_mega_session") as _ms:
+            _ms.return_value.get.side_effect = fake_get
             h = FakeHandler("bytes=5-20")
             self.assertTrue(mega_stream.serve(h, zipper))
         self.assertEqual(h.status, 206)

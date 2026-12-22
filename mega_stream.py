@@ -34,6 +34,24 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 RESOLVE_TIMEOUT = 15
 CACHE_TTL = 300
+
+_MEGA_SESSION = None
+_MEGA_SESSION_LOCK = threading.Lock()
+
+
+def _mega_session():
+    """Shared pooled session for Mega API and download requests."""
+    global _MEGA_SESSION
+    with _MEGA_SESSION_LOCK:
+        if _MEGA_SESSION is None:
+            s = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(
+                pool_connections=8, pool_maxsize=16)
+            s.mount("https://", adapter)
+            s.mount("http://", adapter)
+            s.headers.update({"User-Agent": UA})
+            _MEGA_SESSION = s
+        return _MEGA_SESSION
 _CHUNK = 32 * 1024
 _B64_RE = r"[A-Za-z0-9_\-]+"
 _API_URL = "https://g.api.mega.co.nz/cs"
@@ -100,13 +118,11 @@ def _parse_mega_link(url):
 
 
 def _resolve_mega_link(zipper):
-    session = requests.Session()
-    session.headers.update({"User-Agent": UA,
-                            "Accept-Language": "en-US,en;q=0.9"})
-    session.cookies.set("xla", "s4t")
+    session = _mega_session()
     headers = {"User-Agent": UA,
                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-               "Referer": "https://www.rareanimes.foo/"}
+               "Referer": "https://www.rareanimes.foo/",
+               "Cookie": "xla=s4t"}
     url = mq_stream.normalize_provider_url(zipper)
     visited = set()
     for _ in range(8):
@@ -184,7 +200,7 @@ def _api_get(file_id):
     _seq += 1
     payload = [{"a": "g", "g": 1, "p": file_id}]
     try:
-        r = requests.post(f"{_API_URL}?id={_seq}",
+        r = _mega_session().post(f"{_API_URL}?id={_seq}",
                           headers={"User-Agent": UA},
                           data=json.dumps(payload), timeout=RESOLVE_TIMEOUT)
         data = r.json()
@@ -399,7 +415,7 @@ def serve(handler, zipper):
         try:
             headers = {"User-Agent": UA, "Accept": "*/*",
                        "Range": f"bytes={start}-{end}"}
-            upstream = requests.get(info["url"], headers=headers, stream=True,
+            upstream = _mega_session().get(info["url"], headers=headers, stream=True,
                                     timeout=(4, 15))
             if upstream.status_code not in (200, 206):
                 try:
@@ -458,6 +474,11 @@ def serve(handler, zipper):
                 out = out[:remaining]
             if out:
                 handler.wfile.write(out)
+                if remaining == length:
+                    try:
+                        handler.wfile.flush()
+                    except Exception:
+                        pass
                 remaining -= len(out)
             if remaining <= 0:
                 break
