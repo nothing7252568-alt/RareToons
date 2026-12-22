@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+config.env
+tmdb_cache.json
+index_refresh_state.json*
+episodes_index.jsonl.tmp
+hub_pages.jsonl
+episode_streams.jsonl
+crawl_state.json
+parse_done.json

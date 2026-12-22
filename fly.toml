@@ -1,0 +1,18 @@
+# Keeps the addon running 24/7 so the 8-minute auto-refresh never stops.
+app = "ad-rare-toons-main-373d93c0"
+primary_region = "sin"
+
+[env]
+  PORT = "8000"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "off"    # was autostopping when idle
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  memory = "8gb"
+  cpu_kind = "shared"
+  cpus = 4

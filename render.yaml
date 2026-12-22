@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: rare-toons
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 -u addon.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: AUTO_REFRESH_SECONDS
+        value: "480"
+      - key: RARE_SITE_HOST
+        value: www.rareanimes.foo
+      - key: INDEX_REFRESH_MAX_HUBS
+        value: "32"
