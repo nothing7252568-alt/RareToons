@@ -1134,6 +1134,46 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertEqual(by_hub[hub_b]["mf"], "mf-only-new")
         self.assertNotIn("hc", by_hub[hub_b])
 
+    def test_remake_edition_and_dragon_ball_super_mapping(self):
+        beerus_site = ("Dragon Ball Super: Beerus (REMAKE) "
+                       "Hindi Dubbed Episodes Download HD")
+        self.assertEqual(addon.clean_display_title(beerus_site),
+                         "Dragon Ball Super: Beerus")
+        self.assertTrue(
+            addon._title_aliases(addon.show_key(beerus_site))
+            & addon._title_aliases(addon.show_key("Dragon Ball Super: Beerus")))
+        with patch.object(addon, "prefetch_next_episodes"):
+            rows = addon.gather_episodes("Dragon Ball Super: Beerus", 1, 1)
+        self.assertTrue(rows)
+        self.assertEqual(rows[0]["show_key"],
+                         "dragon ball super beerus remake")
+        with patch.object(addon.mq_stream, "prefetch"), \
+             patch.object(addon.hc_stream, "prefetch"), \
+             patch.object(addon.hc_stream, "start_direct"), \
+             patch.object(addon.mega_stream, "prefetch"):
+            streams = addon.resolve_one(rows[0], "https://addon.example",
+                                        time.time() + 10)
+        self.assertTrue(streams)
+        # An external 'Dragon Ball Super' season request maps to the matching
+        # saga/season bucket, preferring the original run over the remake.
+        for season, marker in (
+            (1, "god destruction beerus saga"),
+            (2, "golden frieza saga"),
+            (3, "duplicate vegeta"),
+            (4, "future trunks saga"),
+            (5, "universe survival saga"),
+        ):
+            with patch.object(addon, "prefetch_next_episodes"):
+                season_rows = addon.gather_episodes(
+                    "Dragon Ball Super", season, 1)
+            self.assertTrue(season_rows, season)
+            self.assertIn(marker, season_rows[0]["show_key"])
+        # Remake-labelled movies also map from their clean external title.
+        doraemon = addon.gather_movies(
+            "Doraemon Nobita's Little Star Wars")
+        self.assertTrue(doraemon)
+        self.assertIn("little star wars", doraemon[0]["show_key"])
+
     def test_link_heal_run_refreshes_index_and_reports_health(self):
         result = {"targets": 2, "fails": 0, "shows": 10,
                   "index_updated": True}

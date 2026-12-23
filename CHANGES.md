@@ -1,3 +1,14 @@
+## Unreleased — title and season mapping fixes
+
+- `remake` editions map to the clean external title. `Dragon Ball Super:
+  Beerus` now finds the site's `Dragon Ball Super: Beerus (REMAKE)` rows, and
+  `Doraemon Nobita's Little Star Wars` maps to the remake-labelled movie.
+- Series requests whose external title is only the base show name (for example
+  `Dragon Ball Super` season 1..5) now map to the matching site saga/season
+  bucket. The original run is preferred over a remake edition.
+- Existing catalog keys and IDs are unchanged, so saved Stremio cards keep
+  resolving.
+
 ## Unreleased — all-provider links and 30-minute healing
 
 - Index refresh now keeps and writes rows for every stream provider

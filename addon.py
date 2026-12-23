@@ -937,6 +937,7 @@ def _season_catalog_id(key, season):
 @lru_cache(maxsize=32768)
 def clean_display_title(title):
     t = title or ""
+    t = re.sub(r"\s*\(\s*(?:\d{4}\s+)?remake\s*\)", "", t, flags=re.I)
     t = re.sub(r"\s*[-–—]\s*Hindi Dubbed.*$", "", t, flags=re.I)
     t = re.sub(r"\s*Hindi Dubbed.*$", "", t, flags=re.I)
     t = re.sub(r"\s*\(?\d{3,4}p.*?\)?\s*$", "", t, flags=re.I)
@@ -3401,6 +3402,17 @@ def _rank_candidates(q, season):
     return scored
 
 
+def _title_aliases(key):
+    """Match keys with/without the site-only 'remake' edition word."""
+    if not key:
+        return set()
+    aliases = {key}
+    stripped = " ".join(tok for tok in key.split() if tok != "remake")
+    if stripped:
+        aliases.add(stripped)
+    return aliases
+
+
 def _strict_stream_candidates(query_name, candidates, display_map):
     """Keep stream lookup from falling through to an unrelated fuzzy title.
 
@@ -3414,9 +3426,15 @@ def _strict_stream_candidates(query_name, candidates, display_map):
     query_key = show_key(query_name)
     if not query_key:
         return []
-    known_keys = set(display_map)
-    if query_key in known_keys:
-        exact = [candidate for candidate in candidates if candidate[1] == query_key]
+    query_aliases = _title_aliases(query_key)
+    exact = []
+    for candidate in candidates:
+        key = candidate[1]
+        display_key = show_key(display_map.get(key, key))
+        if (query_aliases & _title_aliases(key)
+                or query_aliases & _title_aliases(display_key)):
+            exact.append(candidate)
+    if exact:
         # ``show_key`` intentionally drops most numeric tokens.  That is
         # useful for season labels, but it must not make an unavailable movie
         # sequel (e.g. ``... Stand By Me 3``) resolve to an older movie with
@@ -3430,6 +3448,28 @@ def _strict_stream_candidates(query_name, candidates, display_map):
                 ))
             ]
         return exact
+    # Prefix fallback for season-split hubs: external metadata says
+    # "Dragon Ball Super" season 1, while the site stores each saga as its own
+    # key ("dragon ball super god destruction beerus saga"). Only allow it for
+    # a candidate that has the requested season, so unrelated titles sharing
+    # a first word never match.
+    query_words = query_key.split()
+    prefix_matches = []
+    for candidate in candidates:
+        if len(candidate) < 3 or not candidate[2]:
+            continue
+        key = candidate[1]
+        for value in (key, show_key(display_map.get(key, key))):
+            words = value.split()
+            if (len(words) > len(query_words)
+                    and words[:len(query_words)] == query_words):
+                prefix_matches.append(candidate)
+                break
+    if prefix_matches:
+        # Prefer the original run over a site 'remake' edition when the
+        # external title is only the base show name.
+        original = [c for c in prefix_matches if "remake" not in c[1]]
+        return original or prefix_matches
     return [
         candidate for candidate in candidates
         if _normalized_title_similarity(query_name,
