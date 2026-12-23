@@ -1,3 +1,20 @@
+## Unreleased — MovieLinkBD-style direct stream cards
+
+- HubCloud, DLBeta and MediaFire cards use a stable `/go/<route>/<token>.mkv`
+  play URL in the MovieLinkBD card format (`notWebReady: true`, `isBingeable`,
+  `bingeGroup`, `proxyHeaders` with the browser User-Agent, `filename`).
+- On each play `/go/` resolves and 206-verifies a fresh signed CDN URL and
+  returns a `302` redirect to it, so a cached Stremio card never holds an
+  expired direct URL. Cached URLs older than `DIRECT_URL_MAX_AGE` (120 s) are
+  re-probed; dead candidates trigger a full refresh and live-link healing.
+- If no direct URL can be verified within `GO_BUDGET` (8 s), `/go/` falls back
+  to the existing addon proxy stream (`/hc`, `/dlb`, `/mf`), which also heals
+  expired links while streaming.
+- Mega stays on `/mg` because its files are AES-CTR encrypted and need the
+  addon to decrypt them on the fly; its card carries the same `isBingeable`,
+  `bingeGroup` and `filename` fields.
+- MultiQuality (`mq`) cards, routes and ordering are unchanged.
+
 ## Unreleased — add HubCloud direct-file streams
 
 - Index HubCloud (`hc`) zipper links from hub pages next to WatchMultQuality

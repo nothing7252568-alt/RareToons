@@ -70,6 +70,12 @@ SKIP_HOST_RE = re.compile(
 _cache = {}
 _resolve_inflight = {}
 _lock = threading.Lock()
+_direct_cache = {}          # zipper -> (expires, (direct_url, filename))
+_direct_inflight = {}
+_direct_lock = threading.Lock()
+_direct_pool = cf.ThreadPoolExecutor(max_workers=8,
+                                     thread_name_prefix="hc-direct")
+DIRECT_NEG_TTL = 30
 _prefix_cache = {}          # zipper -> dict(expires, data, total, ctype, url, filename)
 _prefix_lock = threading.Lock()
 _prefetch_pool = cf.ThreadPoolExecutor(max_workers=4,
@@ -503,6 +509,106 @@ def clear_cache():
         _cache.clear()
     with _prefix_lock:
         _prefix_cache.clear()
+    with _direct_lock:
+        _direct_cache.clear()
+
+
+def _probe_direct_url(url):
+    """True when the URL answers a real byte-range request (MovieLinkBD
+    style 206 proof); HTML wrapper pages are rejected."""
+    resp = None
+    try:
+        resp = _hc_stream_get(url, _stream_headers(url, "bytes=0-1023"))
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            return False
+        if resp.status_code == 200:
+            return bool(resp.headers.get("Content-Length")
+                        or resp.headers.get("Content-Type"))
+        if resp.status_code == 206:
+            cr = resp.headers.get("Content-Range") or ""
+            return bool(re.match(r"bytes\s+0-\d+/\d+", cr, re.I))
+        return False
+    except Exception:
+        return False
+    finally:
+        _close_hc_response(resp)
+
+
+def _resolve_direct_job(zipper, refresh=False):
+    for attempt in (0, 1):
+        try:
+            cands, filename = resolve_candidates(
+                zipper, refresh=refresh or attempt > 0)
+        except Exception:
+            cands, filename = [], ""
+        for url in cands[:4]:
+            if _probe_direct_url(url):
+                now = time.time()
+                result = (url, filename or "")
+                with _lock:
+                    ent = _cache.get(zipper)
+                    if ent:
+                        ordered = [url] + [u for u in ent[1] if u != url]
+                        _cache[zipper] = (max(ent[0], now + CACHE_TTL),
+                                          ordered, ent[2])
+                with _direct_lock:
+                    _direct_cache[zipper] = (now + CACHE_TTL, now, result)
+                    while len(_direct_cache) > 1000:
+                        _direct_cache.pop(next(iter(_direct_cache)))
+                return result
+        if refresh:
+            break
+    now = time.time()
+    with _direct_lock:
+        _direct_cache[zipper] = (now + DIRECT_NEG_TTL, now, ("", ""))
+    return ("", "")
+
+
+def start_direct(zipper):
+    """Start (or reuse) background resolve+206 probe for a direct URL."""
+    if not zipper or not mq_stream.is_zipper_url(zipper):
+        return None
+    now = time.time()
+    with _direct_lock:
+        hit = _direct_cache.get(zipper)
+        if hit and hit[0] > now:
+            return None
+        fut = _direct_inflight.get(zipper)
+        if fut is None or fut.done():
+            fut = _direct_pool.submit(_resolve_direct_job, zipper, False)
+            _direct_inflight[zipper] = fut
+        return fut
+
+
+def resolve_direct(zipper, deadline=None, max_age=None, refresh=False):
+    """Resolved + range-verified direct media URL for a zipper.
+
+    Returns (direct_url, filename), or ('', '') when resolution fails or the
+    deadline expires. `max_age` rejects a cached URL older than that many
+    seconds (so an expiring signed URL is re-probed/refreshed); `refresh`
+    forces a fresh resolve that also retries with refreshed candidates.
+    """
+    if not zipper or not mq_stream.is_zipper_url(zipper):
+        return "", ""
+    now = time.time()
+    with _direct_lock:
+        hit = _direct_cache.get(zipper)
+        if (hit and hit[0] > now and not refresh
+                and (max_age is None or now - hit[1] <= max_age)):
+            return hit[2]
+        fut = _direct_inflight.get(zipper)
+        if fut is None or fut.done() or refresh:
+            fut = _direct_pool.submit(_resolve_direct_job, zipper, refresh)
+            _direct_inflight[zipper] = fut
+    timeout = None
+    if deadline is not None:
+        timeout = max(0.05, deadline - time.time())
+    try:
+        res = fut.result(timeout=timeout) if timeout is not None else fut.result()
+    except Exception:
+        return "", ""
+    return res or ("", "")
 
 
 def _prefix_get(zipper):

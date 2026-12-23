@@ -236,6 +236,11 @@ UPSTREAM_DOWN_WINDOW = _env_int("UPSTREAM_DOWN_WINDOW", 60)  # circuit breaker w
 # on upstream longer than LIST_BUDGET seconds *in total* (shared deadline for
 # all rows of one request).
 LIST_BUDGET = _env_float("LIST_BUDGET", 2.0)
+# /go/<route>/<token> resolves a fresh signed CDN URL on each play and
+# redirects to it; a stale cached URL is re-probed after DIRECT_URL_MAX_AGE,
+# and the addon proxy stream is the fallback. mq is unchanged.
+GO_BUDGET = _env_float("GO_BUDGET", 8.0)
+DIRECT_URL_MAX_AGE = _env_float("DIRECT_URL_MAX_AGE", 120.0)
 # PREFETCH_ENABLED controls background MultiQuality HLS warming.
 PREFETCH_ENABLED = _env_flag("PREFETCH_ENABLED", True)
 # In-app MultiQuality HLS chain. Nuvio TV/Mobile need a real in-app HLS URL;
@@ -2794,6 +2799,72 @@ def _elect_episode_variant(row, season, episode, public_base, budget, deadline):
     return mq or v.get("mq"), title, dub
 
 
+def _direct_stream_hints(binge_base, suffix, filename, series):
+    """MovieLinkBD-style behaviorHints for direct CDN stream cards."""
+    return {
+        "notWebReady": True,
+        "isBingeable": bool(series),
+        "bingeGroup": f"{binge_base}|{suffix}",
+        "proxyHeaders": {"request": {"User-Agent": UA}},
+        "filename": filename,
+    }
+
+
+def _proxy_stream_hints(binge_base, suffix, filename, series):
+    """Same card shape for the addon-proxied fallback and Mega."""
+    return {
+        "notWebReady": False,
+        "isBingeable": bool(series),
+        "bingeGroup": f"{binge_base}|{suffix}",
+        "filename": filename,
+    }
+
+
+def _go_stream_url(public_base, route, zipper):
+    if not public_base or not zipper:
+        return ""
+    return (f"{public_base}/go/{route}/"
+            f"{hc_stream.encode_token(zipper)}.mkv")
+
+
+def _redirect_direct(handler, url):
+    handler.send_response(302)
+    handler.send_header("Location", url)
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Headers", "*")
+    handler.send_header(
+        "Access-Control-Expose-Headers",
+        "Content-Range, Content-Length, Accept-Ranges")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.send_header("Content-Length", "0")
+    handler.end_headers()
+    return True
+
+
+def serve_direct_go(handler, route, zipper):
+    """Stable /go/<route>/<token> play URL.
+
+    Re-resolves a fresh, 206-verified signed CDN URL on each play (so a
+    cached Stremio card never holds an expired URL) and 302-redirects the
+    player to it. If resolution fails or the cached link died, heal the
+    zipper and fall back to the addon proxy stream.
+    """
+    deadline = time.time() + max(1.0, GO_BUDGET)
+    direct_url, _ = hc_stream.resolve_direct(
+        zipper, deadline=deadline, max_age=DIRECT_URL_MAX_AGE)
+    if direct_url:
+        return _redirect_direct(handler, direct_url)
+    fresh = _heal_zipper(zipper)
+    if fresh and fresh != zipper:
+        direct_url, _ = hc_stream.resolve_direct(
+            fresh, deadline=deadline, max_age=0, refresh=True)
+        if direct_url:
+            return _redirect_direct(handler, direct_url)
+        zipper = fresh
+    return hc_stream.serve(handler, zipper)
+
+
 def resolve_one(row, public_base=None, deadline=None, budget=None):
     """Build the stream entries for one (episode, lang) row.
 
@@ -2873,12 +2944,22 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
         mq_stream.prefetch(mq_zipper)
         _emit_mq_hls(mq_zipper, lang)
 
-    # HubCloud direct file (same naming/ordering style as MultiQuality).
+    # HubCloud / DLBeta / MediaFire use a stable /go/ play URL: each play
+    # refreshes + 206-verifies the signed CDN URL and redirects to the CDN,
+    # with the addon proxy as fallback. This keeps cached Stremio cards valid.
+    series_card = bool(st)
     hc_zipper = _live_alias((row.get("hc") or "").strip())
-    if hc_zipper and public_base and mq_stream.is_zipper_url(hc_zipper):
+    dlb_zipper = _live_alias((row.get("dlb") or "").strip())
+    mf_zipper = _live_alias((row.get("mf") or "").strip())
+    for _dz in (hc_zipper, dlb_zipper, mf_zipper):
+        if _dz and mq_stream.is_zipper_url(_dz):
+            hc_stream.start_direct(_dz)
+
+    # HubCloud direct file (same naming/ordering style as MultiQuality).
+    if hc_zipper and mq_stream.is_zipper_url(hc_zipper):
         hc_stream.prefetch(hc_zipper)
-        url = f"{public_base}/hc/{hc_stream.encode_token(hc_zipper)}.mkv"
-        if url not in seen:
+        url = _go_stream_url(public_base, "hc", hc_zipper)
+        if url and url not in seen:
             seen.add(url)
             studio = dub or row.get("studio") or row.get("provider") or _ADDON_DISPLAY
             name = _simple_server_name(lang, "HubCloud", studio=studio)
@@ -2887,29 +2968,22 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                 name, studio=studio)
             out.append({
                 "name": name,
-                "title": (f"{title} — HubCloud direct file, streamed through "
-                          "the addon (seek-safe)"),
+                "title": f"{title} — HubCloud direct stream",
                 "description": hdesc,
                 "url": url,
-                "behaviorHints": {
-                    "notWebReady": False,
-                    "bingeGroup": f"{binge_base}|hc",
-                    "filename": f"{prefix}.mkv",
-                },
+                "behaviorHints": _direct_stream_hints(
+                    binge_base, "hc", f"{prefix}.mkv", series_card),
             })
 
-    # DLBeta and MediaFire are direct files too: both use the same seek-safe
-    # /hc proxy (its resolver understands watchbeta/Pixeldrain and
-    # LinkBlazer/MediaFire links).
-    for field, label, suffix in (("dlb", "DLBeta", "dlb"),
-                                 ("mf", "MediaFire", "mf")):
-        zip_ = _live_alias((row.get(field) or "").strip())
-        if not (zip_ and public_base and mq_stream.is_zipper_url(zip_)):
+    # DLBeta and MediaFire use the same stable /go/ direct stream format.
+    for field, label, route in (("dlb", "DLBeta", "dlb"),
+                                ("mf", "MediaFire", "mf")):
+        zip_ = dlb_zipper if field == "dlb" else mf_zipper
+        if not (zip_ and mq_stream.is_zipper_url(zip_)):
             continue
         hc_stream.prefetch(zip_)
-        route = "dlb" if field == "dlb" else "mf" if field == "mf" else "hc"
-        url = f"{public_base}/{route}/{hc_stream.encode_token(zip_)}.mkv"
-        if url in seen:
+        url = _go_stream_url(public_base, route, zip_)
+        if not url or url in seen:
             continue
         seen.add(url)
         studio = dub or row.get("studio") or row.get("provider") or _ADDON_DISPLAY
@@ -2919,15 +2993,11 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
             name, studio=studio)
         out.append({
             "name": name,
-            "title": (f"{title} — {label} direct file, streamed through "
-                      "the addon (seek-safe)"),
+            "title": f"{title} — {label} direct stream",
             "description": ddesc,
             "url": url,
-            "behaviorHints": {
-                "notWebReady": False,
-                "bingeGroup": f"{binge_base}|{suffix}",
-                "filename": f"{prefix}.mkv",
-            },
+            "behaviorHints": _direct_stream_hints(
+                binge_base, route, f"{prefix}.mkv", series_card),
         })
 
     # Mega files are encrypted; /mg decrypts them on the fly.
@@ -2948,11 +3018,8 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                           "through the addon (seek-safe)"),
                 "description": mdesc,
                 "url": url,
-                "behaviorHints": {
-                    "notWebReady": False,
-                    "bingeGroup": f"{binge_base}|mg",
-                    "filename": f"{prefix}.mkv",
-                },
+                "behaviorHints": _proxy_stream_hints(
+                    binge_base, "mg", f"{prefix}.mkv", series_card),
             })
 
     return out
@@ -4906,6 +4973,25 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = path.rstrip("/") or "/"
 
+            # ---- Stable direct play route (/go): fresh signed CDN URL +
+            # 302 redirect, proxy stream fallback when resolution fails -----
+            m = re.match(
+                rf"^/go/(hc|dlb|mf)/({hc_stream._B64_RE})"
+                rf"(?:\.[A-Za-z0-9]{{1,5}})?$", path)
+            if m:
+                route = m.group(1)
+                zipper = hc_stream.decode_token(m.group(2))
+                if not zipper:
+                    self._send({"error": "bad token"}, 400)
+                    return
+                zipper = _live_alias(zipper)
+                if serve_direct_go(self, route, zipper):
+                    return
+                label = {"hc": "HubCloud", "dlb": "DLBeta",
+                         "mf": "MediaFire"}[route]
+                self._send({"error": f"{label} stream unavailable"}, 502)
+                return
+
             # ---- HubCloud / DLBeta / MediaFire direct-file proxy ---------
             m = re.match(rf"^/hc/({hc_stream._B64_RE})(?:\.[A-Za-z0-9]{{1,5}})?$",
                          path)
@@ -5278,10 +5364,10 @@ class Handler(BaseHTTPRequestHandler):
 
                 t0 = time.time()
                 public_base = self._public_base()
-                # One shared deadline for the WHOLE request: no matter how
-                # many rows/languages an episode has, the listing is served
-                # within ~LIST_BUDGET seconds. Unresolved servers are still
-                # listed and resolve at playback.
+                # One shared deadline for the WHOLE request: listing stays
+                # within ~LIST_BUDGET seconds. Direct providers resolve lazily
+                # on play through the stable /go/ route (fresh signed URL or
+                # addon proxy fallback).
                 deadline = t0 + LIST_BUDGET
                 streams = []
                 if name:

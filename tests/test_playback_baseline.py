@@ -267,7 +267,9 @@ class PlaybackBaselineTests(unittest.TestCase):
             "episode": 1, "ep_title": "Pilot", "lang": "Hindi",
             "dub": "", "mq": mq_zip, "hc": hc_zip,
         }
-        with patch.object(addon.mq_stream, "prefetch"):
+        with patch.object(addon.mq_stream, "prefetch"), \
+             patch.object(addon.hc_stream, "prefetch"), \
+             patch.object(addon.hc_stream, "start_direct"):
             streams = addon.resolve_one(
                 row, "https://addon.example", time.time() + 10)
         self.assertEqual(len(streams), 2)
@@ -275,8 +277,16 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertIn("[WatchMultQuality]", ranked[0]["name"])
         self.assertTrue(ranked[0]["url"].startswith("https://addon.example/mq/"))
         self.assertIn("[HubCloud]", ranked[1]["name"])
-        self.assertTrue(ranked[1]["url"].startswith("https://addon.example/hc/"))
+        self.assertTrue(ranked[1]["url"].startswith(
+            "https://addon.example/go/hc/"))
         self.assertTrue(ranked[1]["url"].endswith(".mkv"))
+        self.assertTrue(ranked[1]["behaviorHints"]["notWebReady"])
+        self.assertEqual(
+            ranked[1]["behaviorHints"]["proxyHeaders"]["request"]
+            ["User-Agent"], addon.UA)
+        self.assertTrue(ranked[1]["behaviorHints"]["isBingeable"])
+        self.assertEqual(ranked[1]["behaviorHints"]["filename"],
+                         "S01E01.mkv")
         self.assertNotIn("WatchNow", ranked[1]["name"])
 
     def test_hubcloud_only_row_emits_hubcloud_card(self):
@@ -286,12 +296,54 @@ class PlaybackBaselineTests(unittest.TestCase):
             "episode": 1, "ep_title": "Pilot", "lang": "Hindi",
             "dub": "", "mq": None, "hc": hc_zip,
         }
-        streams = addon.resolve_one(
-            row, "https://addon.example", time.time() + 10)
+        with patch.object(addon.hc_stream, "prefetch"), \
+             patch.object(addon.hc_stream, "start_direct"):
+            streams = addon.resolve_one(
+                row, "https://addon.example", time.time() + 10)
         self.assertEqual(len(streams), 1)
         self.assertIn("[HubCloud]", streams[0]["name"])
-        self.assertTrue(streams[0]["url"].startswith("https://addon.example/hc/"))
-        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], False)
+        self.assertTrue(streams[0]["url"].startswith(
+            "https://addon.example/go/hc/"))
+        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], True)
+
+    def test_go_route_redirects_to_fresh_direct_url(self):
+        class FakeHandler:
+            def __init__(self):
+                self.status = None
+                self.sent = {}
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, name, value):
+                self.sent[name] = value
+
+            def end_headers(self):
+                pass
+
+        h = FakeHandler()
+        zipper = "https://animetoonhindi.com/zipper/?url=hc-go"
+        with patch.object(addon.hc_stream, "resolve_direct",
+                          return_value=("https://cdn.example/fresh.mkv",
+                                        "fresh.mkv")) as rd:
+            self.assertTrue(addon.serve_direct_go(h, "hc", zipper))
+        self.assertEqual(h.status, 302)
+        self.assertEqual(h.sent["Location"],
+                         "https://cdn.example/fresh.mkv")
+        self.assertEqual(h.sent["Cache-Control"], "no-store")
+        self.assertEqual(rd.call_args.kwargs["max_age"],
+                         addon.DIRECT_URL_MAX_AGE)
+
+    def test_go_route_heals_then_falls_back_to_proxy(self):
+        old = "https://animetoonhindi.com/zipper/?url=hc-old"
+        fresh = "https://animetoonhindi.com/zipper/?url=hc-fresh"
+        with patch.object(addon.hc_stream, "resolve_direct",
+                          return_value=("", "")), \
+             patch.object(addon, "_heal_zipper", return_value=fresh), \
+             patch.object(addon.hc_stream, "serve", return_value=True) as srv:
+            self.assertTrue(addon.serve_direct_go(object(), "hc", old))
+        srv.assert_called_once()
+        self.assertEqual(srv.call_args.args[1], fresh)
 
     def test_hubcloud_resolver_helpers(self):
         self.assertEqual(
@@ -372,6 +424,38 @@ class PlaybackBaselineTests(unittest.TestCase):
         finally:
             with hc_stream._prefix_lock:
                 hc_stream._prefix_cache.pop(zipper, None)
+
+    def test_hc_resolve_direct_reprobes_and_refreshes_stale_candidate(self):
+        zipper = "https://animetoonhindi.com/zipper/?url=direct-refresh-test"
+        now = time.time()
+        with hc_stream._direct_lock:
+            hc_stream._direct_cache[zipper] = (
+                now + 200, now - 300,
+                ("https://cdn.example/old.mkv", "f.mkv"))
+            hc_stream._direct_inflight.pop(zipper, None)
+        seen = []
+
+        def fake_resolve(z, refresh=False):
+            seen.append(refresh)
+            if refresh:
+                return ["https://cdn.example/new.mkv"], "f.mkv"
+            return ["https://cdn.example/old.mkv"], "f.mkv"
+
+        try:
+            with patch.object(hc_stream, "resolve_candidates",
+                              side_effect=fake_resolve), \
+                 patch.object(hc_stream, "_probe_direct_url",
+                              side_effect=lambda u:
+                              u.endswith("new.mkv")):
+                url, _ = hc_stream.resolve_direct(zipper, max_age=60)
+            self.assertEqual(url, "https://cdn.example/new.mkv")
+            self.assertEqual(seen, [False, True])
+        finally:
+            with hc_stream._direct_lock:
+                hc_stream._direct_cache.pop(zipper, None)
+                hc_stream._direct_inflight.pop(zipper, None)
+            with hc_stream._lock:
+                hc_stream._cache.pop(zipper, None)
 
     def test_hc_prefetch_warms_prefix_and_orders_working_url_first(self):
         zipper = "https://animetoonhindi.com/zipper/?url=hc-prefetch-test"
@@ -509,6 +593,7 @@ class PlaybackBaselineTests(unittest.TestCase):
         }
         with patch.object(addon.mq_stream, "prefetch"), \
              patch.object(addon.hc_stream, "prefetch"), \
+             patch.object(addon.hc_stream, "start_direct"), \
              patch.object(addon.mega_stream, "prefetch"):
             streams = addon.resolve_one(
                 cards_row, "https://addon.example", time.time() + 10)
@@ -517,9 +602,24 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertTrue(any("[DLBeta]" in n for n in names))
         self.assertTrue(any("[MediaFire]" in n for n in names))
         self.assertTrue(any("[Mega]" in n for n in names))
+        by_name = {s["name"].split(" – ")[-1]: s for s in streams}
+        self.assertTrue(by_name["[HubCloud]"]["url"].startswith(
+            "https://addon.example/go/hc/"))
+        self.assertTrue(by_name["[DLBeta]"]["url"].startswith(
+            "https://addon.example/go/dlb/"))
+        self.assertTrue(by_name["[MediaFire]"]["url"].startswith(
+            "https://addon.example/go/mf/"))
+        self.assertEqual(by_name["[MediaFire]"]["behaviorHints"]
+                         ["filename"], "S01E01.mkv")
+        for label in ("[HubCloud]", "[DLBeta]", "[MediaFire]"):
+            self.assertEqual(by_name[label]["behaviorHints"]
+                             ["notWebReady"], True)
+            self.assertTrue(by_name[label]["behaviorHints"]
+                            ["proxyHeaders"]["request"]["User-Agent"])
         mega_cards = [s for s in streams if "[Mega]" in s["name"]]
         self.assertTrue(mega_cards[0]["url"].startswith(
             "https://addon.example/mg/"))
+        self.assertTrue(mega_cards[0]["behaviorHints"]["isBingeable"])
 
     def test_mega_link_parse_and_decrypt_serving(self):
         fid, key = mega_stream._parse_mega_link(
