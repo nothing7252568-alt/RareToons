@@ -1,3 +1,20 @@
+## Unreleased — all-provider links and 30-minute healing
+
+- Index refresh now keeps and writes rows for every stream provider
+  (`mq`, `hc`, `dlb`, `mg`, `mf`). Earlier it kept only `mq`/`hc`, so rows
+  that only had DLBeta, Mega or MediaFire links disappeared after a refresh.
+- Next-episode prefetch now also pre-verifies HubCloud, DLBeta and MediaFire
+  direct `/go` links, not only candidate URLs.
+- Added a background link healer (`LINK_HEAL_ENABLED`, default on) that
+  re-crawls all stored hub pages every 30 minutes (`LINK_HEAL_INTERVAL=1800`,
+  6 workers). The same cycle discovers newly published hubs, refreshes
+  posters, and replaces changed or expired provider links in
+  `episodes_index.jsonl`; the runtime index is reloaded and stream caches are
+  cleared, so listings and playback use the fresh links automatically.
+- The regular 8-minute auto-refresh still adds new hubs, new rows for every
+  provider, and new posters continuously.
+- `/health` now reports `link_heal` state, progress and the last result.
+
 ## Unreleased — MovieLinkBD-style direct stream cards
 
 - HubCloud, DLBeta and MediaFire cards use a stable `/go/<route>/<token>.mkv`

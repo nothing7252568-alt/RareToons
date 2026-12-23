@@ -15,6 +15,7 @@ import hc_stream
 import mega_stream
 import mq_stream
 import parse_hubs
+import refresh_index
 if _OLD_PORT is None:
     os.environ.pop("PORT", None)
 else:
@@ -1043,6 +1044,112 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertFalse(mq_stream.is_provider_url(
             "http://animetoonhindi.com/streambeta/?url=abc"
         ))
+
+    def test_refresh_keeps_provider_only_rows_and_drops_watchnow(self):
+        rows = [
+            {"show": "A", "hub_url": "https://www.rareanimes.foo/a/",
+             "episode": 1, "lang": "Hindi", "dlb": "z-dlb"},
+            {"show": "B", "hub_url": "https://www.rareanimes.foo/b/",
+             "episode": 1, "lang": "Hindi", "mg": "z-mg"},
+            {"show": "C", "hub_url": "https://www.rareanimes.foo/c/",
+             "episode": 1, "lang": "Hindi", "mf": "z-mf"},
+            {"show": "D", "hub_url": "https://www.rareanimes.foo/d/",
+             "episode": 1, "lang": "Hindi", "wn": "z-wn"},
+        ]
+        kept = refresh_index.retained_index_rows(rows, set(), [])
+        self.assertEqual(len(kept), 3)
+        self.assertEqual([r["show"] for r in kept], ["A", "B", "C"])
+
+    def test_force_all_refresh_replaces_all_provider_links(self):
+        import tempfile
+        from pathlib import Path
+        hub_a = "https://www.rareanimes.foo/a/"
+        hub_b = "https://www.rareanimes.foo/b/"
+        hub_new = "https://www.rareanimes.foo/new-show/"
+        old_rows = [
+            {"show": "Show A", "hub_url": hub_a, "season": 1,
+             "episode": 1, "ep_title": "P", "lang": "Hindi", "dub": "",
+             "mq": "mq-old", "hc": "hc-old", "dlb": "dlb-old",
+             "mg": "mg-old", "mf": "mf-old"},
+            {"show": "Show B", "hub_url": hub_b, "season": 1,
+             "episode": 1, "ep_title": "P", "lang": "Hindi", "dub": "",
+             "hc": "hc-old-b"},
+        ]
+        hubs = {refresh_index.strong(hub_a):
+                {"url": hub_a, "title": "Show A"},
+                refresh_index.strong(hub_b):
+                {"url": hub_b, "title": "Show B"}}
+        state = {"generated_at": "2026-01-01 00:00:00 UTC"}
+
+        def fake_crawl(url):
+            rec = {"url": url, "title": "Show", "info": {}}
+            if url == hub_b:
+                row = {"show": "Show B", "hub_url": url, "season": 1,
+                       "episode": 1, "ep_title": "P", "lang": "Hindi",
+                       "dub": "", "dlb": "dlb-only-new",
+                       "mg": "mg-only-new", "mf": "mf-only-new"}
+            elif url == hub_new:
+                row = {"show": "New Show", "hub_url": url, "season": 1,
+                       "episode": 1, "ep_title": "P", "lang": "Hindi",
+                       "dub": "", "mq": "mq-new-show",
+                       "hc": "hc-new-show", "dlb": "dlb-new-show",
+                       "mg": "mg-new-show", "mf": "mf-new-show"}
+            else:
+                row = {"show": "Show A", "hub_url": url, "season": 1,
+                       "episode": 1, "ep_title": "P", "lang": "Hindi",
+                       "dub": "", "mq": "mq-new", "hc": "hc-new",
+                       "dlb": "dlb-new", "mg": "mg-new", "mf": "mf-new"}
+            return url, rec, [row]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(refresh_index, "ROOT", root), \
+                 patch.object(refresh_index, "_load_refresh_state",
+                              return_value=(state, hubs, list(old_rows))), \
+                 patch.object(refresh_index, "_save_refresh_state"), \
+                 patch.object(refresh_index, "sync_local_file",
+                              return_value=True), \
+                 patch.object(refresh_index, "collect_targets",
+                              return_value=({hub_new}, [], {})), \
+                 patch.object(refresh_index, "crawl_hub_rows",
+                              side_effect=fake_crawl):
+                result = refresh_index.run(force_all=True, workers=2,
+                                           quiet=True)
+            saved = [json.loads(line) for line in
+                     (root / "episodes_index.jsonl").read_text(
+                         encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(result["targets"], 3)
+        self.assertEqual(result["new_hubs"], 1)
+        self.assertEqual(result["fails"], 0)
+        self.assertTrue(result["index_updated"])
+        self.assertEqual({r["hub_url"] for r in saved},
+                         {hub_a, hub_b, hub_new})
+        by_hub = {r["hub_url"]: r for r in saved}
+        self.assertEqual(by_hub[hub_new]["mf"], "mf-new-show")
+        self.assertEqual(by_hub[hub_a]["mf"], "mf-new")
+        self.assertEqual(by_hub[hub_a]["dlb"], "dlb-new")
+        self.assertEqual(by_hub[hub_a]["mq"], "mq-new")
+        self.assertEqual(by_hub[hub_b]["dlb"], "dlb-only-new")
+        self.assertEqual(by_hub[hub_b]["mg"], "mg-only-new")
+        self.assertEqual(by_hub[hub_b]["mf"], "mf-only-new")
+        self.assertNotIn("hc", by_hub[hub_b])
+
+    def test_link_heal_run_refreshes_index_and_reports_health(self):
+        result = {"targets": 2, "fails": 0, "shows": 10,
+                  "index_updated": True}
+        self.assertEqual(addon.LINK_HEAL_INTERVAL, 30 * 60)
+        with patch.object(refresh_index, "run", return_value=result) as run, \
+             patch.object(addon, "_reload_index") as reload, \
+             patch.object(addon, "_expire_runtime_caches") as expire:
+            out = addon._link_heal_run()
+        self.assertEqual(out, result)
+        self.assertTrue(run.call_args.kwargs["force_all"])
+        reload.assert_called_once()
+        expire.assert_called_once()
+        status = addon._link_heal_status()
+        self.assertEqual(status["status"], "ok")
+        self.assertEqual(status["total_hubs"], 2)
+        self.assertTrue(status["last_finished_at"])
 
 
 if __name__ == "__main__":

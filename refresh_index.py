@@ -20,6 +20,7 @@ Usage notes:
   * the addon can run this automatically every eight minutes, or it can be
     run manually from the repo root
 """
+import concurrent.futures as cf
 import json
 import math
 import os
@@ -444,7 +445,7 @@ def retained_index_rows(old_rows, refreshed_keys, fresh_rows=None):
         row.pop("sb", None)
         row.pop("store", None)
         row.pop("wn", None)
-        if row.get("mq") or row.get("hc"):
+        if any(row.get(field) for field in P.PROVIDER_FIELDS):
             kept.append(row)
     return kept
 
@@ -531,9 +532,41 @@ def parse_fetched_hub(requested_url, html, final_url=None):
     return C.parse_hub_page(effective_url, html)
 
 
+def crawl_hub_rows(url):
+    """Fetch + parse one hub page; returns (url, rec|None, parsed_rows)."""
+    html, final_url = C.fetch(url)
+    if html is None:
+        return url, None, []
+    rec = parse_fetched_hub(url, html, final_url)
+    season_hint = None
+    info = rec.get("info") or {}
+    m = re.search(r"\d+", str(info.get("season") or ""))
+    if m:
+        season_hint = int(m.group())
+    else:
+        m2 = P.SEASON_RE.search(rec.get("title", ""))
+        if m2:
+            season_hint = int(m2.group(1))
+    parsed_rows = P.parse_html(
+        html, rec["url"], rec.get("title", ""), season_hint,
+        fetch=_fetch_hub_html,
+    )
+    # Keep every stream provider link; WatchNow/StreamBeta/store stay out.
+    for _r in parsed_rows:
+        _r.pop("sb", None)
+        _r.pop("store", None)
+        _r.pop("wn", None)
+    return url, rec, parsed_rows
+
+
 def run(feed_pages=1, rest_pages=2, max_hubs=8, quiet=False,
-        progress_callback=None, checkpoint_callback=None):
-    """Refresh a bounded batch of new/changed hubs without a large data file."""
+        progress_callback=None, checkpoint_callback=None, force_all=False,
+        workers=1):
+    """Refresh a bounded batch of new/changed hubs without a large data file.
+
+    force_all=True re-crawls every stored hub page (used by the periodic link
+    healer) so changed/expired provider links are replaced with fresh ones.
+    """
     def log(*a):
         if not quiet:
             print(*a, flush=True)
@@ -561,26 +594,51 @@ def run(feed_pages=1, rest_pages=2, max_hubs=8, quiet=False,
 
     state, hub_by_key, old_idx = _load_refresh_state()
     baseline = state.get("generated_at")
-    all_targets = set(select_targets(
-        cand, feed, wp_posts, list(hub_by_key.values()),
-        baseline_modified_gmt=baseline,
-    ))
+    if force_all:
+        if old_idx is None:
+            old_idx = _read_index_rows()
+        hub_urls = {hub.get("url") for hub in hub_by_key.values()
+                    if isinstance(hub, dict) and hub.get("url")}
+        hub_urls.update(row.get("hub_url") for row in old_idx
+                        if row.get("hub_url"))
+        # Also pick up newly published hub pages in the same cycle, so the
+        # full heal doubles as new-content + poster discovery.
+        for url in cand:
+            if is_real_hub(url) or is_root_level_post_url(url):
+                canonical = canonical_hub_url(url)
+                if canonical:
+                    hub_urls.add(canonical)
+        for post in wp_posts.values():
+            url = post.get("url") if isinstance(post, dict) else ""
+            if url and (is_real_hub(url) or is_root_level_post_url(url)):
+                canonical = canonical_hub_url(url)
+                if canonical:
+                    hub_urls.add(canonical)
+        targets = sorted(hub_urls)
+        all_targets = list(targets)
+        pending_targets = False
+        priority_target_count = len(targets)
+    else:
+        all_targets = set(select_targets(
+            cand, feed, wp_posts, list(hub_by_key.values()),
+            baseline_modified_gmt=baseline,
+        ))
 
-    def freshness(url):
-        post = wp_posts.get(strong(url), {})
-        return (
-            _parse_utc(post.get("modified_gmt"))
-            or datetime.min.replace(tzinfo=timezone.utc),
-            url,
-        )
+        def freshness(url):
+            post = wp_posts.get(strong(url), {})
+            return (
+                _parse_utc(post.get("modified_gmt"))
+                or datetime.min.replace(tzinfo=timezone.utc),
+                url,
+            )
 
-    # Do not revive the old all-hub parser backfill at app startup. Each run
-    # handles at most max_hubs, leaving unprocessed targets eligible next time.
-    all_targets = sorted(all_targets, key=freshness, reverse=True)
-    max_hubs = max(1, int(max_hubs))
-    targets = all_targets[:max_hubs]
-    pending_targets = len(all_targets) > len(targets)
-    priority_target_count = len(targets)
+        # Do not revive the old all-hub parser backfill at app startup. Each
+        # run handles at most max_hubs, leaving targets eligible next time.
+        all_targets = sorted(all_targets, key=freshness, reverse=True)
+        max_hubs = max(1, int(max_hubs))
+        targets = all_targets[:max_hubs]
+        pending_targets = len(all_targets) > len(targets)
+        priority_target_count = len(targets)
     if targets and old_idx is None:
         old_idx = _read_index_rows()
     if old_idx is None:
@@ -659,79 +717,97 @@ def run(feed_pages=1, rest_pages=2, max_hubs=8, quiet=False,
             })
         return kept, final_rows
 
-    for i, url in enumerate(targets):
-        phase = "latest_content"
-        report_progress(
-            phase, completed=i, total=len(targets), current=i + 1,
-            priority=priority_target_count,
+    phase = "latest_content" if priority_target_count else "catalog_finalize"
+    total_targets = len(targets)
+    checkpoint_every = (max(total_targets, 1) if force_all
+                        else FRESH_CHECKPOINT_EVERY)
+
+    def record_success(url, rec, parsed_rows):
+        canonical_url = rec.get("url") or url
+        key = strong(canonical_url)
+        prior = (hub_by_key.get(key) or hub_by_key.get(strong(url))
+                 or next((item for item in hub_by_key.values()
+                          if hub_slug(item.get("url", ""))
+                          == hub_slug(canonical_url)), {}))
+        post = wp_posts.get(key)
+        metadata = {
+            "url": canonical_url,
+            "title": rec.get("title", ""),
+            "parser_version": PARSER_VERSION,
+        }
+        if post and post.get("modified_gmt"):
+            metadata["wp_modified_gmt"] = post["modified_gmt"]
+        elif prior.get("wp_modified_gmt"):
+            metadata["wp_modified_gmt"] = prior["wp_modified_gmt"]
+        if key not in original_hub_keys:
+            new_hubs.append(metadata)
+        hub_by_key.pop(strong(url), None)
+        if is_root_level_post_url(canonical_url):
+            canonical_slug = hub_slug(canonical_url)
+            for old_key, old_hub in list(hub_by_key.items()):
+                if (old_key != key and canonical_slug
+                        and hub_slug(old_hub.get("url", ""))
+                        == canonical_slug):
+                    hub_by_key.pop(old_key, None)
+        hub_by_key[key] = metadata
+        refreshed_keys.update((key, strong(url)))
+        # Every stream provider is written; WatchNow/StreamBeta/store stay out.
+        new_rows.extend(
+            _r for _r in parsed_rows
+            if any(_r.get(_f) for _f in P.PROVIDER_FIELDS)
         )
-        html, final_url = C.fetch(url)
-        if html is None:
+
+    def target_done(completed, url, rec, parsed_rows):
+        if rec is None:
             fails.append(url)
         else:
-            rec = parse_fetched_hub(url, html, final_url)
-            canonical_url = rec.get("url") or url
-            key = strong(canonical_url)
-            prior = (hub_by_key.get(key) or hub_by_key.get(strong(url))
-                     or next((item for item in hub_by_key.values()
-                              if hub_slug(item.get("url", ""))
-                              == hub_slug(canonical_url)), {}))
-            post = wp_posts.get(key)
-            metadata = {
-                "url": canonical_url,
-                "title": rec.get("title", ""),
-                "parser_version": PARSER_VERSION,
-            }
-            if post and post.get("modified_gmt"):
-                metadata["wp_modified_gmt"] = post["modified_gmt"]
-            elif prior.get("wp_modified_gmt"):
-                metadata["wp_modified_gmt"] = prior["wp_modified_gmt"]
-            if key not in original_hub_keys:
-                new_hubs.append(metadata)
-            hub_by_key.pop(strong(url), None)
-            if is_root_level_post_url(canonical_url):
-                canonical_slug = hub_slug(canonical_url)
-                for old_key, old_hub in list(hub_by_key.items()):
-                    if (old_key != key and canonical_slug
-                            and hub_slug(old_hub.get("url", ""))
-                            == canonical_slug):
-                        hub_by_key.pop(old_key, None)
-            hub_by_key[key] = metadata
-            refreshed_keys.update((key, strong(url)))
-            season_hint = None
-            info = rec.get("info") or {}
-            m = re.search(r"\d+", str(info.get("season") or ""))
-            if m:
-                season_hint = int(m.group())
-            else:
-                m2 = P.SEASON_RE.search(rec.get("title", ""))
-                if m2:
-                    season_hint = int(m2.group(1))
-            parsed_rows = P.parse_html(
-                html, rec["url"], rec.get("title", ""), season_hint,
-                fetch=_fetch_hub_html,
-            )
-            # WatchMultQuality and HubCloud are written to the runtime index.
-            # WatchNow/StreamBeta/store/ZIP sources stay excluded.
-            for _r in parsed_rows:
-                _r.pop("sb", None)
-                _r.pop("store", None)
-                _r.pop("wn", None)
-            new_rows.extend([
-                _r for _r in parsed_rows if _r.get("mq") or _r.get("hc")
-            ])
-
-        completed = i + 1
+            record_success(url, rec, parsed_rows)
         report_progress(
-            phase, completed=completed, total=len(targets),
+            phase, completed=completed, total=total_targets,
             priority=priority_target_count,
         )
-        if completed % FRESH_CHECKPOINT_EVERY == 0 or completed == len(targets):
+        if completed % checkpoint_every == 0 or completed == total_targets:
             publish_snapshot(completed)
-            if completed % 20 == 0 or completed == len(targets):
-                log(f"  [{completed}/{len(targets)}] hubs={len(new_hubs)} "
+            if completed % 20 == 0 or completed == total_targets:
+                log(f"  [{completed}/{total_targets}] hubs={len(new_hubs)} "
                     f"ep-rows={len(new_rows)} "
                     f"fails={len(fails)} {time.time()-t0:.0f}s")
+
+    try:
+        worker_count = max(1, int(workers or 1))
+    except (TypeError, ValueError):
+        worker_count = 1
+    if worker_count > 1 and total_targets > 1:
+        completed = 0
+        with cf.ThreadPoolExecutor(
+            max_workers=min(worker_count, total_targets),
+            thread_name_prefix="heal-hub",
+        ) as pool:
+            futures = {pool.submit(crawl_hub_rows, url): url
+                       for url in targets}
+            for fut in cf.as_completed(futures):
+                url = futures[fut]
+                try:
+                    _, rec, parsed_rows = fut.result()
+                except Exception:
+                    rec, parsed_rows = None, []
+                completed += 1
+                target_done(completed, url, rec, parsed_rows)
+    else:
+        report_progress(
+            phase, completed=0, total=total_targets, current=None,
+            priority=priority_target_count,
+        )
+        for i, url in enumerate(targets):
+            report_progress(
+                phase, completed=i, total=total_targets, current=i + 1,
+                priority=priority_target_count,
+            )
+            try:
+                _, rec, parsed_rows = crawl_hub_rows(url)
+            except Exception:
+                rec, parsed_rows = None, []
+            target_done(i + 1, url, rec, parsed_rows)
 
     if not targets:
         report_progress("catalog_finalize")

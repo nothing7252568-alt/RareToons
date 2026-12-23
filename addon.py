@@ -3459,11 +3459,19 @@ def prefetch_next_episodes(key, season, episode):
     for rows in buckets:
         for r in rows:
             if r.get("episode") in wanted:
-                mq_stream.prefetch(r.get("mq"))
-                hc_stream.prefetch(r.get("hc"))
-                hc_stream.prefetch(r.get("dlb"))
-                hc_stream.prefetch(r.get("mf"))
-                mega_stream.prefetch(r.get("mg"))
+                mq_stream.prefetch(_live_alias(r.get("mq")))
+                hc_z = _live_alias(r.get("hc"))
+                dlb_z = _live_alias(r.get("dlb"))
+                mf_z = _live_alias(r.get("mf"))
+                mg_z = _live_alias(r.get("mg"))
+                hc_stream.prefetch(hc_z)
+                hc_stream.prefetch(dlb_z)
+                hc_stream.prefetch(mf_z)
+                # Pre-verify the direct /go links too, not just candidates.
+                hc_stream.start_direct(hc_z)
+                hc_stream.start_direct(dlb_z)
+                hc_stream.start_direct(mf_z)
+                mega_stream.prefetch(mg_z)
 
 
 def gather_episodes(query_name, season, episode):
@@ -4572,6 +4580,7 @@ class Handler(BaseHTTPRequestHandler):
             "uptime_s": int(time.time() - _START_TS),
             "keepalive": _keepalive_status(),
             "index_refresh": _index_refresh_status(),
+            "link_heal": _link_heal_status(),
             "chrome_impersonation": _curl_requests is not None,
         }).encode()
         self.send_response(200)
@@ -5460,6 +5469,46 @@ def _index_refresh_status():
         return status
 
 
+# ---------------------------------------------------- all-link healing ----
+# Every stored hub page is re-crawled on a 30-minute cycle. Changed or
+# expired provider links (mq/hc/dlb/mg/mf) replace the old values in
+# episodes_index.jsonl, and runtime caches are invalidated so listings and
+# playback use the new links immediately.
+LINK_HEAL_ENABLED = _env_flag("LINK_HEAL_ENABLED", True)
+LINK_HEAL_INTERVAL = max(_env_int("LINK_HEAL_INTERVAL", 30 * 60), 60)
+LINK_HEAL_WORKERS = max(_env_int("LINK_HEAL_WORKERS", 6), 1)
+LINK_HEAL_START_DELAY = max(_env_int("LINK_HEAL_START_DELAY", 60), 0)
+_INDEX_RUN_LOCK = threading.Lock()
+_LINK_HEAL_STATUS_LOCK = threading.Lock()
+_LINK_HEAL_STATUS = {
+    "enabled": LINK_HEAL_ENABLED,
+    "interval_s": LINK_HEAL_INTERVAL,
+    "status": "not_started",
+    "phase": "idle",
+    "completed_hubs": 0,
+    "total_hubs": 0,
+    "last_started_at": None,
+    "last_progress_at": None,
+    "last_finished_at": None,
+    "last_success_at": None,
+    "last_error": None,
+    "last_result": None,
+}
+
+
+def _update_link_heal_status(**updates):
+    with _LINK_HEAL_STATUS_LOCK:
+        _LINK_HEAL_STATUS.update(updates)
+
+
+def _link_heal_status():
+    with _LINK_HEAL_STATUS_LOCK:
+        status = dict(_LINK_HEAL_STATUS)
+        if status.get("last_result"):
+            status["last_result"] = dict(status["last_result"])
+        return status
+
+
 def _utc_timestamp():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -5487,6 +5536,8 @@ def _expire_runtime_caches():
             _pick_cache.clear()
         with _hls_playlist_lock:
             _hls_playlist_cache.clear()
+        hc_stream.clear_cache()
+        mega_stream.clear_cache()
         _LIVE.expire_all()
         with _tmdb_lock:
             for key in [k for k in _tmdb_cache
@@ -5542,14 +5593,15 @@ def _index_auto_refresh(feed_pages=INDEX_REFRESH_FEED_PAGES,
                 last_checkpoint_at=now,
             )
 
-        n = _R.run(
-            feed_pages=feed_pages,
-            rest_pages=rest_pages,
-            max_hubs=INDEX_REFRESH_MAX_HUBS,
-            quiet=True,
-            progress_callback=report_progress,
-            checkpoint_callback=reload_checkpoint,
-        )
+        with _INDEX_RUN_LOCK:
+            n = _R.run(
+                feed_pages=feed_pages,
+                rest_pages=rest_pages,
+                max_hubs=INDEX_REFRESH_MAX_HUBS,
+                quiet=True,
+                progress_callback=report_progress,
+                checkpoint_callback=reload_checkpoint,
+            )
         if isinstance(n, dict) and (
                 n.get("index_updated") or n.get("posters_updated")):
             _reload_index()
@@ -5627,6 +5679,109 @@ def _index_auto_refresh_loop():
             # If one scan takes longer than its interval, don't overlap it or
             # spin through missed runs; schedule a full interval from finish.
             next_run = now + INDEX_REFRESH_INTERVAL
+
+
+def _link_heal_run():
+    """Re-crawl every stored hub and replace changed/expired stream links."""
+    started_at = _utc_timestamp()
+    _update_link_heal_status(
+        status="running",
+        phase="crawling",
+        completed_hubs=0,
+        total_hubs=0,
+        last_started_at=started_at,
+        last_progress_at=started_at,
+        last_error=None,
+    )
+    try:
+        import refresh_index as _R
+
+        def report_progress(update):
+            _update_link_heal_status(
+                completed_hubs=update.get("completed_hubs", 0),
+                total_hubs=update.get("total_hubs", 0),
+                last_progress_at=_utc_timestamp(),
+            )
+
+        def reload_checkpoint(update):
+            _reload_index()
+            _expire_runtime_caches()
+            _update_link_heal_status(
+                completed_hubs=update.get("completed_hubs", 0),
+                total_hubs=update.get("total_hubs", 0),
+                last_progress_at=_utc_timestamp(),
+            )
+
+        with _INDEX_RUN_LOCK:
+            n = _R.run(
+                feed_pages=INDEX_REFRESH_FEED_PAGES,
+                rest_pages=INDEX_REFRESH_REST_PAGES,
+                max_hubs=0,
+                quiet=True,
+                progress_callback=report_progress,
+                checkpoint_callback=reload_checkpoint,
+                force_all=True,
+                workers=LINK_HEAL_WORKERS,
+            )
+        if isinstance(n, dict) and n.get("index_updated"):
+            _reload_index()
+        _expire_runtime_caches()
+        result = {
+            key: n.get(key)
+            for key in ("targets", "new_hubs", "new_rows", "fails",
+                        "shows", "index_updated", "posters_updated")
+        } if isinstance(n, dict) else {}
+        finished_at = _utc_timestamp()
+        status = "partial" if result.get("fails") else "ok"
+        updates = {
+            "status": status,
+            "phase": "complete",
+            "completed_hubs": result.get("targets", 0) or 0,
+            "total_hubs": result.get("targets", 0) or 0,
+            "last_progress_at": finished_at,
+            "last_finished_at": finished_at,
+            "last_error": None,
+            "last_result": result,
+        }
+        if status == "ok":
+            updates["last_success_at"] = finished_at
+        _update_link_heal_status(**updates)
+        print(f"[heal] {status}: {result.get('targets', 0) or 0} hubs, "
+              f"+{result.get('new_hubs', 0) or 0} new hubs, "
+              f"+{result.get('new_rows', 0) or 0} rows, "
+              f"posters={result.get('posters_updated', 0) or 0}, "
+              f"fails={result.get('fails', 0) or 0} -> "
+              f"{'index reloaded' if result.get('index_updated') else 'index unchanged'}",
+              flush=True)
+        return n
+    except Exception as e:
+        finished_at = _utc_timestamp()
+        _update_link_heal_status(
+            status="error",
+            phase="error",
+            last_progress_at=finished_at,
+            last_finished_at=finished_at,
+            last_error=f"{type(e).__name__}: {e}"[:300],
+            last_result=None,
+        )
+        print(f"[heal] failed (serving the current index): "
+              f"{type(e).__name__}: {e}", flush=True)
+        return None
+
+
+def _link_heal_loop():
+    """Full link-healing cycle every LINK_HEAL_INTERVAL (30 min)."""
+    if LINK_HEAL_START_DELAY:
+        if _INDEX_REFRESH_STOP.wait(LINK_HEAL_START_DELAY):
+            return
+    while not _INDEX_REFRESH_STOP.is_set():
+        try:
+            _link_heal_run()
+        except BaseException as exc:
+            print(f"[heal] loop error: {type(exc).__name__}: {exc}",
+                  flush=True)
+        if _INDEX_REFRESH_STOP.wait(LINK_HEAL_INTERVAL):
+            break
 
 
 # ------------------------------------------------- keep-alive (anti-sleep) -----
@@ -5788,6 +5943,12 @@ def main():
               f"{INDEX_REFRESH_REST_PAGES} WordPress REST pages "
               f"(first run immediately)",
               flush=True)
+    if LINK_HEAL_ENABLED:
+        threading.Thread(target=_link_heal_loop, name="link-heal",
+                         daemon=True).start()
+        print(f"[heal] all-stream link healing: every {LINK_HEAL_INTERVAL}s, "
+              f"{LINK_HEAL_WORKERS} workers, start delay "
+              f"{LINK_HEAL_START_DELAY}s", flush=True)
     if KEEPALIVE:
         threading.Thread(target=_keepalive_loop, name="keepalive",
                          daemon=True).start()
