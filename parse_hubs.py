@@ -117,6 +117,21 @@ LANG_TAIL_RE = re.compile(
     r"marathi|punjabi|dual\s*audio|dual|multi\s*audio|multi)(?:\s*(?:sub|dub|"
     r"subbed|dubbed|audio))?)\s*$", re.I)
 
+def _stream_kind(label, href):
+    """Classify a link. A zipper URL is WatchMultiQuality (mq) even when
+    its visible label says 'Download'. WatchNow labels are never indexed,
+    even if the URL itself is a zipper."""
+    tl = (label or "").lower()
+    if re.search(r"watch\s*now|watchnow", tl):
+        return "dl"
+    kind = classify_label(label)
+    if kind in PROVIDER_FIELDS:
+        return kind
+    if is_streaming_url(href):
+        return "mq"
+    return kind
+
+
 LANG_SECTION_RE = re.compile(
     r"^\s*(?P<lang>hindi|english|tamil|telugu|japanese|malayalam|bengali|"
     r"kannada|marathi|punjabi|dual\s*audio|dual|multi\s*audio|multi)"
@@ -531,7 +546,7 @@ def parse_html(html, hub, title, season_hint, fetch=None, probe=None):
             # fall through: this very element may carry the episode's links
             # (old two-line layout keeps working: no anchors here -> the
             # next element's links are attributed to cur_ep)
-        anchors = [(classify_label(a.get_text(" ", strip=True)), a["href"])
+        anchors = [(_stream_kind(a.get_text(" ", strip=True), a["href"]), a["href"])
                    for a in el.find_all("a", href=True)]
         # streaming files only: keep indexed direct/HLS providers; WatchNow
         # and ZIP/download links are dropped entirely
@@ -590,7 +605,7 @@ def parse_html(html, hub, title, season_hint, fetch=None, probe=None):
                  r.get("mq"), r.get("hc"), r.get("dlb"), r.get("mg"),
                  r.get("mf")) for r in out}
     for block in content.find_all("div"):
-        anchors = [(classify_label(a.get_text(" ", strip=True)), a["href"])
+        anchors = [(_stream_kind(a.get_text(" ", strip=True), a["href"]), a["href"])
                    for a in block.find_all("a", href=True, recursive=False)]
         anchors = [(k, h) for k, h in anchors
                    if k in PROVIDER_FIELDS and is_streaming_url(h)]

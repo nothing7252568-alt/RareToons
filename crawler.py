@@ -230,12 +230,14 @@ def parse_hub_page(url, html):
                 if h not in watch_pages:
                     watch_pages.append(h)
             elif is_streaming_url(h):
-                if is_download_link(h, t) or WATCHNOW_LABEL_RE.search(t):
-                    continue   # streaming files only, no downloads/WatchNow
-                if re.search(r"watch\s*multi\s*quality|mult\s*quality", t, re.I):
-                    streams.append({"label": "WatchMultQuality", "url": h})
-                elif re.search(r"hub\s*cloud|hubcloud", t, re.I):
+                if WATCHNOW_LABEL_RE.search(t):
+                    continue   # WatchNow links are never indexed
+                if re.search(r"hub\s*cloud|hubcloud", t, re.I):
                     streams.append({"label": "HubCloud", "url": h})
+                else:
+                    # A zipper URL is WatchMultiQuality even when its label
+                    # only says "Download".
+                    streams.append({"label": "WatchMultQuality", "url": h})
 
     return {
         "url": url,
