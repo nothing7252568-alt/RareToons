@@ -1,3 +1,17 @@
+## Unreleased — prevent host 502 on slow/dead streams
+
+- Fixed `/go/dlb` (and `/hc`, `/mf`) requests closing the connection with no
+  response, which hosts show as a Cloudflare/Beamup `502 Host Error`. Provider
+  fetch errors (including `curl_cffi` connection/TLS resets) are now caught,
+  and the HTTP handler always replies with JSON instead of crashing its thread.
+- Added bounded budgets for direct resolution, proxy fallback and live-link
+  healing (`GO_TOTAL_BUDGET=20`, `GO_FALLBACK_BUDGET=12`,
+  `HC_RESOLVE_BUDGET=18`, `HC_SERVE_BUDGET=15`). A dead/expired link now fails
+  fast with the app's own JSON error instead of waiting past the host proxy
+  timeout.
+- Added a short negative cache for failed provider resolutions and closed
+  provider sessions after each resolve to prevent resource leaks.
+
 ## Unreleased — title and season mapping fixes
 
 - `remake` editions map to the clean external title. `Dragon Ball Super:
@@ -6,6 +20,15 @@
 - Series requests whose external title is only the base show name (for example
   `Dragon Ball Super` season 1..5) now map to the matching site saga/season
   bucket. The original run is preferred over a remake edition.
+- Title matching now handles possessive/apostrophe spacing (`Dexter's` vs
+  `Dexters`), joined spellings (`Aoashi` vs `Ao Ashi`, `KochiKame`), plural
+  differences, and long official subtitles. Season ranking considers
+  season-split keys before shortening the list, fixing external seasons for
+  Pokemon (`Season 18`, etc.), JoJo arcs, Bleach TYBW and Beyblade.
+- Added explicit aliases for localized official titles that spelling rules
+  cannot infer (Ben 10 Classic, Beyblade sagas, Digimon Fusion, Ejen Ali,
+  Agent Ali, Ghost Stories, Trigun Stampede, Shin-chan/Doraemon movies and
+  Detective Conan / Case Closed).
 - Existing catalog keys and IDs are unchanged, so saved Stremio cards keep
   resolving.
 

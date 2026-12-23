@@ -10,6 +10,8 @@ _OLD_PORT = os.environ.get("PORT")
 os.environ["PORT"] = "8000"
 import time
 
+import requests
+
 import addon
 import hc_stream
 import mega_stream
@@ -454,6 +456,55 @@ class PlaybackBaselineTests(unittest.TestCase):
                 hc_stream._direct_inflight.pop(zipper, None)
             with hc_stream._lock:
                 hc_stream._cache.pop(zipper, None)
+
+    def test_hc_resolve_candidates_swallows_provider_errors(self):
+        zipper = "https://animetoonhindi.com/zipper/?url=curl-reset-test"
+        with patch.object(hc_stream, "_curl_requests", None), \
+             patch.object(requests.Session, "get",
+                          side_effect=RuntimeError("connection reset")):
+            self.assertEqual(hc_stream._resolve_candidates(zipper), ([], ""))
+
+    def test_hc_serve_returns_false_instead_of_crashing_on_resolve_error(self):
+        class FakeHandler:
+            headers = {}
+            sent = False
+
+            def send_response(self, code):
+                self.sent = True
+
+            def send_header(self, name, value):
+                pass
+
+            def end_headers(self):
+                pass
+
+            def _send(self, obj, code=200):
+                self.sent = True
+
+        zipper = "https://animetoonhindi.com/zipper/?url=serve-error-test"
+        h = FakeHandler()
+        with patch.object(addon.hc_stream, "resolve_candidates",
+                          side_effect=RuntimeError("curl error")):
+            self.assertFalse(addon.hc_stream.serve(h, zipper))
+        self.assertFalse(h.sent)
+
+    def test_go_route_timeout_keeps_fallback_and_heal_bounded(self):
+        zipper = "https://animetoonhindi.com/zipper/?url=bounded-timeout"
+        with patch.object(addon.hc_stream, "resolve_direct",
+                          return_value=("", "")), \
+             patch.object(addon.hc_stream, "serve", return_value=False) as srv:
+            start = time.time()
+            self.assertFalse(addon.serve_direct_go(
+                object(), "dlb", zipper, deadline=time.time() - 0.1))
+        self.assertLess(time.time() - start, 2.0)
+        srv.assert_not_called()
+        with patch.object(addon.hc_stream, "resolve_direct",
+                          return_value=("", "")), \
+             patch.object(addon.hc_stream, "serve", return_value=True) as srv:
+            deadline = time.time() + 1.0
+            self.assertTrue(addon.serve_direct_go(
+                object(), "dlb", zipper, deadline=deadline))
+        self.assertLessEqual(srv.call_args.kwargs["deadline"], deadline)
 
     def test_hc_prefetch_warms_prefix_and_orders_working_url_first(self):
         zipper = "https://animetoonhindi.com/zipper/?url=hc-prefetch-test"
@@ -1173,6 +1224,88 @@ class PlaybackBaselineTests(unittest.TestCase):
             "Doraemon Nobita's Little Star Wars")
         self.assertTrue(doraemon)
         self.assertIn("little star wars", doraemon[0]["show_key"])
+
+    def test_external_title_and_season_mapping_gaps(self):
+        # External TMDB/Cinemeta titles that differ from the site's spelling
+        # or split seasons must resolve to the matching local bucket.
+        series_checks = (
+            ("Dexter's Laboratory", 1, "dexters laboratory"),
+            ("Aoashi", 1, "ao ashi"),
+            ("Avatar The Legend of Korra", 1, "avatar legend korra"),
+            ("Kick Buttowski: Suburban Daredevil", 1, "kick buttowski"),
+            ("As a Reincarnated Aristocrat, I'll Use My Appraisal Skill "
+             "to Rise in the World", 1,
+             "as reincarnated aristocrat i ll use my appraisal skill"),
+            ("Pok\u00e9mon", 18, "pokemon xy kalos quest"),
+            ("JoJo's Bizarre Adventure", 3,
+             "jojo s bizarre adventure diamond is unbreakable"),
+            ("Bleach", 3, "bleach thousand year blood war jio cinema"),
+            ("Crayon Shin-chan Spin-off", 1,
+             "shinchan spin off alien vs shinnosuke"),
+            ("Crayon Shin-chan Spin-off", 3,
+             "shinchan spin off lone wolf family"),
+            ("Marvel's Avengers", 3,
+             "avengers assemble ultron revolution"),
+            ("Ben 10", 1, "ben classic"),
+            ("Beyblade", 3, "beyblade g revolution"),
+            ("Beyblade: Metal Fight Beyblade", 2,
+             "beyblade metal masters"),
+            ("TRIGUN STAMPEDE", 2, "trigun stargaze"),
+            ("KochiKame", 1, "kochikame"),
+            ("Tangled The Series", 1, "tangled"),
+            ("Ninja Hattori-Kun Returns", 4, "ninja hattori returns"),
+            ("Little Baldy Hagemaru", 1, "hagemaru"),
+            ("Kiteretsu Daihyakka", 1, "kiteretsu"),
+            ("Agent Ali", 1, "ejen ali"),
+            ("Digimon Fusion", 1, "digimon xros wars"),
+            ("Ghost Stories", 1, "ghosts at school ghost at school"),
+            ("Chinpui", 1, "chimpui"),
+            ("Atashin'chi", 1, "shin atashinchi"),
+            ("Chip 'n' Dale Rescue Rangers", 1,
+             "chip n dales rescue rangers"),
+            ("Gods' Games We Play", 1, "gods game we play"),
+        )
+        with patch.object(addon, "prefetch_next_episodes"):
+            for title, season, expected in series_checks:
+                bucket = (addon.SERIES.get((expected, season))
+                          or addon.SERIES.get((expected, 0)))
+                self.assertTrue(bucket, expected)
+                episode = bucket[0]["episode"]
+                rows = addon.gather_episodes(title, season, episode)
+                self.assertTrue(rows, title)
+                self.assertEqual(rows[0]["show_key"], expected, title)
+
+        movie_checks = (
+            ("Stand by Me Doraemon 2", "doraemon stand by me 2"),
+            ("Crayon Shinchan the Movie: The Storm Called: "
+             "Operation Golden Spy", "shin chan spy"),
+            ("Case Closed: The Crimson Love Letter",
+             "detective conan crimson love letter"),
+            ("Doraemon: The New Record of Nobita's Spaceblazer",
+             "doraemon adventures koya koya planet"),
+            ("Doraemon: Nobita and the Galaxy Super-express",
+             "doraemon galaxy super express"),
+            ("Ghost in the Shell: Arise - Border 5: Pyrophoric Cult",
+             "ghost shell arise pyrophoric cult"),
+            ("The Garden of Words", "garden words kotonoha no niwa"),
+            ("To the Forest of Fireflies Light (Hotarubi no Mori e) Movie",
+             "to forest fireflies light hotarubi no mori e"),
+        )
+        for title, expected in movie_checks:
+            rows = addon.gather_movies(title)
+            self.assertTrue(rows, title)
+            self.assertEqual(rows[0]["show_key"], expected, title)
+
+        # Explicit aliases also drive meta mapping, and generic one-word
+        # queries must not pull arbitrary Doraemon movies.
+        self.assertEqual(
+            addon._best_local_title_match(
+                "Crayon Shinchan the Movie: The Storm Called: Operation "
+                "Golden Spy", "movie")[0],
+            "shin chan spy",
+        )
+        self.assertEqual(addon.gather_movies("Frozen 2"), [])
+        self.assertEqual(addon.gather_movies("Doraemon"), [])
 
     def test_link_heal_run_refreshes_index_and_reports_health(self):
         result = {"targets": 2, "fails": 0, "shows": 10,

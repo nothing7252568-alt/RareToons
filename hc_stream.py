@@ -33,6 +33,9 @@ import mq_stream
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 RESOLVE_TIMEOUT = 15
+RESOLVE_BUDGET = 18.0
+SERVE_BUDGET = 15.0
+NEG_TTL = 15.0
 CACHE_TTL = 300
 _B64_RE = r"[A-Za-z0-9_\-]+"
 
@@ -42,6 +45,18 @@ def _env_int(key, default):
         return int(os.environ.get(key) or default)
     except Exception:
         return default
+
+
+def _env_float(key, default):
+    try:
+        return float(os.environ.get(key) or default)
+    except Exception:
+        return default
+
+
+RESOLVE_BUDGET = max(2.0, _env_float("HC_RESOLVE_BUDGET", RESOLVE_BUDGET))
+SERVE_BUDGET = max(2.0, _env_float("HC_SERVE_BUDGET", SERVE_BUDGET))
+NEG_TTL = max(1.0, _env_float("HC_NEG_TTL", NEG_TTL))
 
 
 # Direct files (especially pixeldrain) have ~1.5 s time-to-first-byte. Warm
@@ -68,6 +83,7 @@ SKIP_HOST_RE = re.compile(
     r"one\.one\.one\.one|a-ads\.com)$|play4u\.pages\.dev", re.I)
 
 _cache = {}
+_neg_cache = {}
 _resolve_inflight = {}
 _lock = threading.Lock()
 _direct_cache = {}          # zipper -> (expires, (direct_url, filename))
@@ -343,7 +359,7 @@ def _media_candidates(html, base_url=""):
     return [item[3] for item in found]
 
 
-def _resolve_blazer_page(session, html, final_url):
+def _resolve_blazer_page(session, html, final_url, deadline=None):
     """Target URL behind a blazer.raretoonsindia.com link-shortener page."""
     soup = BeautifulSoup(html or "", "lxml")
     form = soup.find("form")
@@ -361,9 +377,21 @@ def _resolve_blazer_page(session, html, final_url):
                "Accept": "application/json, text/javascript, */*; q=0.01"}
     # The link page enforces its 3-second counter on the server too.
     for wait in (3.15, 0.6):
+        if deadline is not None:
+            remaining = deadline - time.time()
+            if remaining <= 0.3:
+                break
+            wait = min(wait, remaining)
         time.sleep(wait)
         try:
-            res = session.post(action, data=fields, headers=headers, timeout=20)
+            timeout = 20
+            if deadline is not None:
+                remaining = deadline - time.time()
+                if remaining <= 0.3:
+                    break
+                timeout = max(1.0, min(timeout, remaining))
+            res = session.post(action, data=fields, headers=headers,
+                               timeout=timeout)
             data = res.json()
         except Exception:
             continue
@@ -409,7 +437,7 @@ def _resolve_mediafire_page(html, final_url):
     return [href], filename
 
 
-def _resolve_candidates(zipper):
+def _resolve_candidates(zipper, deadline=None):
     """(ordered direct media URLs, filename) for one HubCloud zipper."""
     if not mq_stream.is_zipper_url(zipper):
         return [], ""
@@ -424,61 +452,88 @@ def _resolve_candidates(zipper):
                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
     filename = ""
     visited = set()
-    for _ in range(6):
-        if not url or url in visited:
-            break
-        visited.add(url)
+    try:
+        for _ in range(6):
+            if not url or url in visited:
+                break
+            if deadline is not None and time.time() >= deadline - 0.2:
+                break
+            visited.add(url)
+            timeout = RESOLVE_TIMEOUT
+            if deadline is not None:
+                timeout = max(0.5, min(timeout, deadline - time.time()))
+            try:
+                # curl_cffi raises its own RequestException class, which does
+                # not inherit requests.RequestException. Catch everything here
+                # so one dead/reset host cannot crash the request thread and
+                # turn into a host-level 502.
+                r = session.get(url, headers=headers, timeout=timeout,
+                                allow_redirects=True)
+            except Exception:
+                break
+            try:
+                if r.status_code >= 400 or not r.text:
+                    break
+                final_url = r.url or url
+                host = (urlparse(final_url).hostname or "").lower()
+                text = r.text
+                if "hubcloud" in host and "hubcloud.php" not in final_url:
+                    filename = _filename_from_html(text) or filename
+                    dl = _hubcloud_download_link(text, final_url)
+                    if dl:
+                        url = dl
+                        continue
+                if "blazer." in host or "linkblazer" in text[:4000].lower():
+                    dl = _resolve_blazer_page(session, text, final_url,
+                                              deadline=deadline)
+                    if dl:
+                        url = dl
+                        continue
+                if (host == "mediafire.com"
+                        or host.endswith(".mediafire.com")) \
+                        and "download" not in host:
+                    cands, mf_name = _resolve_mediafire_page(text, final_url)
+                    if cands:
+                        return cands, mf_name or filename
+                cands = _media_candidates(text, final_url)
+                # Keep only real media/server links here; the gamerxyt
+                # download page is the normal place where they appear.
+                if cands and ("hubcloud.php" in final_url
+                              or "gamerxyt" in host):
+                    return cands, filename
+                nxt = _next_hop(text)
+                if nxt:
+                    url = urljoin(final_url, nxt)
+                    continue
+                if cands:
+                    return cands, filename
+                break
+            except Exception:
+                break
+    finally:
         try:
-            r = session.get(url, headers=headers, timeout=RESOLVE_TIMEOUT,
-                            allow_redirects=True)
-        except requests.RequestException:
-            break
-        if r.status_code >= 400 or not r.text:
-            break
-        final_url = r.url or url
-        host = (urlparse(final_url).hostname or "").lower()
-        text = r.text
-        if "hubcloud" in host and "hubcloud.php" not in final_url:
-            filename = _filename_from_html(text) or filename
-            dl = _hubcloud_download_link(text, final_url)
-            if dl:
-                url = dl
-                continue
-        if "blazer." in host or "linkblazer" in text[:4000].lower():
-            dl = _resolve_blazer_page(session, text, final_url)
-            if dl:
-                url = dl
-                continue
-        if (host == "mediafire.com" or host.endswith(".mediafire.com")) \
-                and "download" not in host:
-            cands, mf_name = _resolve_mediafire_page(text, final_url)
-            if cands:
-                return cands, mf_name or filename
-        cands = _media_candidates(text, final_url)
-        # Keep only real media/server links here; the gamerxyt download page
-        # is the normal place where they appear.
-        if cands and ("hubcloud.php" in final_url or "gamerxyt" in host):
-            return cands, filename
-        nxt = _next_hop(text)
-        if nxt:
-            url = urljoin(final_url, nxt)
-            continue
-        if cands:
-            return cands, filename
-        break
+            session.close()
+        except Exception:
+            pass
     return [], filename
 
 
-def resolve_candidates(zipper, refresh=False):
+def resolve_candidates(zipper, refresh=False, deadline=None):
     now = time.time()
+    if deadline is None:
+        deadline = now + RESOLVE_BUDGET
     owner = True
     ev = None
     if not refresh:
         while True:
+            now = time.time()
             with _lock:
                 hit = _cache.get(zipper)
                 if hit and hit[0] > now:
                     return hit[1], hit[2]
+                neg = _neg_cache.get(zipper)
+                if neg and neg > now:
+                    return [], ""
                 ev = _resolve_inflight.get(zipper)
                 if ev is None:
                     ev = threading.Event()
@@ -486,16 +541,27 @@ def resolve_candidates(zipper, refresh=False):
                     owner = True
                     break
                 owner = False
-            ev.wait(10)
-            now = time.time()
+            remaining = deadline - time.time()
+            if remaining <= 0.05:
+                return [], ""
+            ev.wait(min(10.0, remaining))
+            if time.time() >= deadline:
+                return [], ""
     try:
-        cands, filename = _resolve_candidates(zipper)
-        if cands:
-            with _lock:
+        cands, filename = _resolve_candidates(zipper, deadline=deadline)
+        now = time.time()
+        with _lock:
+            if cands:
                 _cache[zipper] = (now + CACHE_TTL, cands, filename)
+                _neg_cache.pop(zipper, None)
                 if len(_cache) > 1000:
                     for k in [k for k, v in _cache.items() if v[0] <= now]:
                         _cache.pop(k, None)
+            else:
+                _neg_cache[zipper] = now + NEG_TTL
+                if len(_neg_cache) > 2000:
+                    for k in [k for k, t in _neg_cache.items() if t <= now]:
+                        _neg_cache.pop(k, None)
         return cands, filename
     finally:
         if owner and ev is not None:
@@ -507,6 +573,7 @@ def resolve_candidates(zipper, refresh=False):
 def clear_cache():
     with _lock:
         _cache.clear()
+        _neg_cache.clear()
     with _prefix_lock:
         _prefix_cache.clear()
     with _direct_lock:
@@ -537,6 +604,8 @@ def _probe_direct_url(url):
 
 def _resolve_direct_job(zipper, refresh=False):
     try:
+        # resolve_candidates applies its own bounded deadline when none is
+        # given; keep the two-argument call for test/back-compat mocks.
         cands, filename = resolve_candidates(zipper, refresh=refresh)
     except Exception:
         cands, filename = [], ""
@@ -865,25 +934,43 @@ def _serve_prefix(handler, zipper, rng):
     return True
 
 
-def serve(handler, zipper):
+def serve(handler, zipper, deadline=None):
     """Proxy the HubCloud direct file for one /hc/<token> request.
 
     Returns True when a response was sent, False when every source failed so
-    the caller can fall back to MultiQuality.
+    the caller can fall back to MultiQuality.  Resolution and upstream
+    attempts are bounded so a dead/slow host cannot hold the request open
+    until the deployment proxy shows a 502 host error.
     """
     if not mq_stream.is_zipper_url(zipper):
         handler._send({"error": "bad token"}, 400)
         return True
+    if deadline is None:
+        deadline = time.time() + SERVE_BUDGET
     rng = (handler.headers.get("Range") or "").strip()
-    if _serve_prefix(handler, zipper, rng):
-        return True
+    try:
+        if _serve_prefix(handler, zipper, rng):
+            return True
+    except Exception:
+        pass
     reasons = []
     for attempt in (0, 1):
-        cands, filename = resolve_candidates(zipper, refresh=attempt > 0)
+        if time.time() >= deadline - 0.2:
+            reasons.append("deadline")
+            break
+        try:
+            cands, filename = resolve_candidates(
+                zipper, refresh=attempt > 0, deadline=deadline)
+        except Exception as exc:
+            reasons.append(f"resolve {type(exc).__name__}")
+            continue
         if not cands:
             reasons.append("no direct source")
             continue
         for url in cands:
+            if time.time() >= deadline - 0.2:
+                reasons.append("deadline")
+                break
             upstream = None
             try:
                 headers = _stream_headers(url, rng or None)
@@ -900,7 +987,15 @@ def serve(handler, zipper):
                     _close_hc_response(upstream)
                     upstream = None
                     continue
-                _send_upstream(handler, upstream, filename)
+                try:
+                    _send_upstream(handler, upstream, filename)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception as exc:
+                    # Headers may already be sent; never retry on the same
+                    # connection after starting the body.
+                    print(f"[hc] stream interrupted: {type(exc).__name__}",
+                          flush=True)
                 return True
             except (BrokenPipeError, ConnectionResetError):
                 return True

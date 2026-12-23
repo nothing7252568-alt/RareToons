@@ -84,6 +84,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import unicodedata
 from collections import defaultdict, Counter
 from functools import lru_cache
@@ -240,6 +241,8 @@ LIST_BUDGET = _env_float("LIST_BUDGET", 2.0)
 # redirects to it; a stale cached URL is re-probed after DIRECT_URL_MAX_AGE,
 # and the addon proxy stream is the fallback. mq is unchanged.
 GO_BUDGET = _env_float("GO_BUDGET", 8.0)
+GO_FALLBACK_BUDGET = _env_float("GO_FALLBACK_BUDGET", 12.0)
+GO_TOTAL_BUDGET = _env_float("GO_TOTAL_BUDGET", 20.0)
 DIRECT_URL_MAX_AGE = _env_float("DIRECT_URL_MAX_AGE", 120.0)
 # PREFETCH_ENABLED controls background MultiQuality HLS warming.
 PREFETCH_ENABLED = _env_flag("PREFETCH_ENABLED", True)
@@ -1461,6 +1464,26 @@ def _heal_zipper(zipper):
     if _LIVE.stats["healed"] != before:
         _live_save()
     return fresh if fresh and fresh != zipper else None
+
+
+_HEAL_WAIT_POOL = cf.ThreadPoolExecutor(max_workers=4,
+                                        thread_name_prefix="heal-wait")
+
+
+def _heal_zipper_bounded(zipper, timeout):
+    """Wait at most `timeout` seconds for a fresh link.
+
+    Slow hub fetches continue in the background and still update the alias
+    cache, but a dead link can never hold a player request until the hosting
+    proxy returns its own 502 page.
+    """
+    if not LIVE_LINK_REFRESH or not zipper or timeout <= 0:
+        return None
+    try:
+        fut = _HEAL_WAIT_POOL.submit(_heal_zipper, zipper)
+        return fut.result(timeout=timeout)
+    except Exception:
+        return None
 
 
 # Download mirrors (mega/mediafire/zip packs) must never be treated as streams.
@@ -2843,20 +2866,27 @@ def _redirect_direct(handler, url):
     return True
 
 
-def serve_direct_go(handler, route, zipper):
+def serve_direct_go(handler, route, zipper, deadline=None):
     """Stable /go/<route>/<token> play URL.
 
     Re-resolves + 206-verifies a fresh signed CDN URL and 302-redirects the
     player to it. If the direct URL is not verified (including a connection
     reset from the CDN probe), immediately fall back to the addon proxy
-    stream instead of waiting on another resolve attempt.
+    stream. The whole response is bounded below the hosting proxy timeout.
     """
-    deadline = time.time() + max(1.0, GO_BUDGET)
+    now = time.time()
+    if deadline is None:
+        deadline = now + max(2.0, GO_TOTAL_BUDGET)
+    direct_deadline = min(deadline, now + max(1.0, GO_BUDGET))
     direct_url, _ = hc_stream.resolve_direct(
-        zipper, deadline=deadline, max_age=DIRECT_URL_MAX_AGE)
+        zipper, deadline=direct_deadline, max_age=DIRECT_URL_MAX_AGE)
     if direct_url:
         return _redirect_direct(handler, direct_url)
-    return hc_stream.serve(handler, zipper)
+    if time.time() >= deadline - 0.2:
+        return False
+    proxy_deadline = min(deadline,
+                         time.time() + max(1.0, GO_FALLBACK_BUDGET))
+    return hc_stream.serve(handler, zipper, deadline=proxy_deadline)
 
 
 def resolve_one(row, public_base=None, deadline=None, budget=None):
@@ -3390,27 +3420,286 @@ def build_streams(rows, public_base, deadline):
     return streams
 
 
+def _alias_rank_score(query_aliases, query_seqs, query_words, key):
+    """Alias-aware ranking score so normalized titles reach the shortlist."""
+    key_aliases = _title_aliases(key)
+    if query_aliases & key_aliases:
+        return 1.0
+    key_tokens = set(key.split())
+    if query_words.isdisjoint(key_tokens):
+        # Single compact aliases (aoashi) can still intersect without token
+        # overlap; that case is handled above. Other matches need a token.
+        if all(query_words.isdisjoint(set(a.split())) for a in key_aliases):
+            return 0.0
+    key_seqs = [tuple(alias.split()) for alias in key_aliases]
+    best = 0.0
+    for qseq in query_seqs:
+        qset = set(qseq)
+        for kseq in key_seqs:
+            kset = set(kseq)
+            if qseq == kseq:
+                return 1.0
+            if qset.isdisjoint(kset):
+                continue
+            if _token_containment_match(qseq, kseq):
+                if len(qseq) < len(kseq) and kseq[:len(qseq)] == qseq:
+                    best = max(best, 0.95)
+                elif len(qseq) > len(kseq) and qseq[:len(kseq)] == kseq:
+                    best = max(best, 0.93)
+                else:
+                    best = max(best, 0.9)
+            elif qset <= kset:
+                best = max(best, 0.85)
+            elif kset <= qset:
+                best = max(best, 0.8)
+    return best
+
+
 def _rank_candidates(q, season):
     cands = set(k for k, _ in SERIES.keys()) | set(MOVIES.keys()) | SHOWS
+    query_aliases = _title_aliases(q)
+    query_seqs = []
+    seen_seq = set()
+    for alias in query_aliases:
+        seq = tuple(alias.split())
+        if seq and seq not in seen_seq:
+            seen_seq.add(seq)
+            query_seqs.append(seq)
+    query_words = set()
+    for seq in query_seqs:
+        if len(seq) > 1 or len(seq[0]) >= 7:
+            query_words.update(seq)
     scored = []
     for key in cands:
         s = match_score(q, key)
+        if s < 0.9:
+            s = max(s, _alias_rank_score(
+                query_aliases, query_seqs, query_words, key))
         if s >= 0.6:
-            has_season = (season is not None and (key, season) in SERIES)
+            has_season = (season is not None
+                          and ((key, season) in SERIES
+                               or (season == 1 and (key, 0) in SERIES)))
             scored.append((s, key, has_season))
-    scored.sort(key=lambda t: (-t[0], len(t[1].split()), 0 if t[2] else 1))
+    scored.sort(key=lambda t: (-t[0], 0 if t[2] else 1, len(t[1].split())))
     return scored
 
 
+EXTERNAL_TITLE_ALIASES = {
+    # Localized/alternate official titles that cannot be inferred by spelling.
+    # Values are existing catalog keys; catalog keys and IDs stay unchanged.
+    "agent ali": ("ejen ali",),
+    "atashin chi": ("shin atashinchi",),
+    "atashinchi": ("shin atashinchi",),
+    "miraculous secrets": ("miraculous tales ladybug cat noir",),
+    "ben 10": ("ben classic",),
+    "ben 10 reboot": ("ben reboot",),
+    "ben 10 2016": ("ben reboot",),
+    "beyblade": ("beyblade remastered", "beyblade v force",
+                 "beyblade g revolution"),
+    "beyblade metal fight beyblade": (
+        "beyblade metal fusion", "beyblade metal masters",
+        "beyblade metal fury cn", "beyblade metal fury disney",
+        "beyblade shogun steel"),
+    "chinpui": ("chimpui",),
+    "digimon fusion": ("digimon xros wars",),
+    "ghost stories": ("ghosts at school ghost at school",),
+    "trigun stampede": ("trigun stampede", "trigun stargaze"),
+    "ben 10 vs the universe the movie": ("ben versus universe",),
+    "demon slayer kimetsu no yaiba the movie mugen train": (
+        "demon slayer mugen train",),
+    "doraemon the new record of nobita s spaceblazer": (
+        "doraemon adventures koya koya planet",),
+    "doraemon nobita and the winged braves": (
+        "doraemon nobita aur birdopia ka sultan",),
+    "doraemon nobita s three visionary swordsmen": (
+        "doraemon nobita three magical swordsmen",),
+    "doraemon nobita s little star wars": (
+        "doraemon nobita s little star wars remake",),
+    "doraemon nobita s little star wars 2021": (
+        "doraemon nobita s little star wars remake",),
+    "stand by me doraemon": ("doraemon stand by me",),
+    "stand by me doraemon 2": ("doraemon stand by me 2",),
+    "ghost in the shell arise border 5 pyrophoric cult": (
+        "ghost shell arise pyrophoric cult",),
+    "the mermaid princess": ("little mermaid attack pirates",),
+    "crayon shinchan the movie action kamen vs leotard devil": (
+        "shin chan action kamen vs higure rakshas",),
+    "crayon shinchan the movie the storm called the battle of the warring states": (
+        "shin chan battle warring states",),
+    "crayon shinchan the movie the legend called dance amigo": (
+        "shin chan dance amigo",),
+    "crayon shinchan the movie the storm called the jungle": (
+        "shin chan bungle jungle",),
+    "crayon shinchan the movie the legend called buri buri 3 minutes charge": (
+        "shin chan buri buri minutes charge",),
+    "crayon shinchan the movie burst hot spring battle": (
+        "shin chan hot spring battle",),
+    "crayon shinchan the movie fast asleep the great assault on the dreaming world": (
+        "shin chan dreaming world",),
+    "crayon shinchan the movie roar kasukabe animal kingdom": (
+        "shin chan kasukabe animal kingdom",),
+    "crayon shinchan the movie crash scribble kingdom and almost four heroes": (
+        "shin chan rakuga kingdom",),
+    "crayon shinchan the movie the storm called the singing buttocks bomb": (
+        "shin chan singing bomb",),
+    "crayon shinchan the movie serious battle robot dad strikes back": (
+        "shin chan robot dad",),
+    "crayon shinchan the movie the storm called operation golden spy": (
+        "shin chan spy",),
+    "crayon shinchan the movie the secret treasure of buri buri kingdom": (
+        "shin chan treasure buri buri kingdom",),
+    "crayon shinchan the movie super dimension the storm called my bride": (
+        "shin chan villain aur dulhan",),
+}
+_ALIAS_LOOKUP = {}
+for _alias_name, _alias_keys in EXTERNAL_TITLE_ALIASES.items():
+    _ALIAS_LOOKUP[_alias_name] = tuple(_alias_keys)
+
+
+def _external_alias_keys(name):
+    """Return local catalog keys for known alternate external titles."""
+    raw_full = re.sub(r"\s+", " ",
+                      norm_text(clean_display_title(name))).strip()
+    raw_no_year = re.sub(r"\b(?:19|20)\d{2}\b", " ", raw_full)
+    raw_no_year = re.sub(r"\s+", " ", raw_no_year).strip()
+    variants = []
+    for raw in (raw_full, raw_no_year):
+        if not raw:
+            continue
+        if raw not in variants:
+            variants.append(raw)
+        if raw.startswith("the "):
+            variant = raw[4:]
+            if variant not in variants:
+                variants.append(variant)
+    out = []
+    for variant in variants:
+        for key in _ALIAS_LOOKUP.get(variant, ()):
+            if key not in out:
+                out.append(key)
+    return tuple(out)
+
+
+@lru_cache(maxsize=65536)
 def _title_aliases(key):
-    """Match keys with/without the site-only 'remake' edition word."""
+    """Normalized matching aliases for a title key.
+
+    Handles site-only 'remake' labels, apostrophe/possessive spacing
+    (Dexters vs Dexter's), joined spellings (Aoashi vs Ao Ashi,
+    KochiKame vs Kochi Kame), and Crayon Shinchan naming differences,
+    without changing catalog keys or IDs.
+    """
     if not key:
-        return set()
-    aliases = {key}
+        return frozenset()
+    bases = [key]
     stripped = " ".join(tok for tok in key.split() if tok != "remake")
-    if stripped:
-        aliases.add(stripped)
-    return aliases
+    if stripped and stripped != key:
+        bases.append(stripped)
+    for base in list(bases):
+        text = " ".join(base.split())
+        if "case closed" in text:
+            bases.append(text.replace("case closed", "detective conan"))
+        words = text.split()
+        if "s" in words:
+            no_s = " ".join(w for w in words if w != "s")
+            if no_s:
+                bases.append(no_s)
+        norm_words = []
+        for word in words:
+            if word in ("crayon", "complete", "kun", "marvel", "nobita",
+                        "remake", "s"):
+                continue
+            if word == "shinchan":
+                norm_words.extend(("shin", "chan"))
+            else:
+                norm_words.append(word)
+        if norm_words:
+            joined = " ".join(norm_words)
+            bases.append(joined)
+            sing = []
+            for word in norm_words:
+                if (len(word) > 3 and word.endswith("s")
+                        and not word.endswith(("ss", "us"))):
+                    sing.append(word[:-1])
+                else:
+                    sing.append(word)
+            if sing != norm_words:
+                bases.append(" ".join(sing))
+    bases = [base for base in bases if base]
+    # Also singularize the original key (plural title vs singular site title).
+    for base in list(bases):
+        words = base.split()
+        sing = [w[:-1] if (len(w) > 3 and w.endswith("s")
+                           and not w.endswith(("ss", "us"))) else w
+                for w in words]
+        if sing and sing != words:
+            bases.append(" ".join(sing))
+    aliases = set()
+    for base in bases:
+        if not base:
+            continue
+        aliases.add(base)
+        aliases.add(base.replace(" ", ""))
+    return frozenset(aliases)
+
+
+def _token_containment_match(first, second, movie=False):
+    """True when one token sequence is a meaningful part of the other.
+
+    Used for shortened/expanded official titles (The Legend of Korra vs
+    Avatar The Legend of Korra, Kick Buttowski vs Kick Buttowski: Suburban
+    Daredevil, long light-novel subtitles, romaji suffixes on movie names).
+    Single tokens only match when distinctive (>=7 chars).
+    """
+    if first == second:
+        return True
+    if len(first) <= len(second):
+        short, long = first, second
+    else:
+        short, long = second, first
+    n, m = len(short), len(long)
+    if n == 0 or m == 0:
+        return False
+    if n == 1:
+        # Only a local one-word title inside a longer external title (e.g.
+        # Kiteretsu vs Kiteretsu Daihyakka, Tangled vs Tangled: Short Cuts).
+        # A single generic query word must not pull an arbitrary movie.
+        if movie or short is first or len(short[0]) < 7:
+            return False
+    pos = -1
+    for i in range(m - n + 1):
+        if long[i:i + n] == short:
+            pos = i
+            break
+    if pos < 0:
+        return False
+    if n == 1:
+        return True
+    if pos == 0 and (movie or n >= 3):
+        return True                 # prefix of a longer title
+    return (n / m) >= 0.5
+
+
+def _inject_alias_candidates(query_name, season, candidates, display_map):
+    alias_keys = _external_alias_keys(query_name)
+    if not alias_keys:
+        return candidates
+    alias_values = []
+    existing = {c[1]: c for c in candidates}
+    for key in alias_keys:
+        if key not in display_map:
+            continue
+        has_season = (season is not None
+                      and ((key, season) in SERIES
+                           or (season == 1 and (key, 0) in SERIES)))
+        base = existing.get(key)
+        alias_values.append((1.0, key,
+                             base[2] if base is not None else has_season))
+    if not alias_values:
+        return candidates
+    alias_set = set(alias_keys)
+    rest = [c for c in candidates if c[1] not in alias_set]
+    return alias_values + rest
 
 
 def _strict_stream_candidates(query_name, candidates, display_map):
@@ -3424,45 +3713,75 @@ def _strict_stream_candidates(query_name, candidates, display_map):
     match, using the same symmetric title score used by metadata matching.
     """
     query_key = show_key(query_name)
-    if not query_key:
+    if not query_key and not _external_alias_keys(query_name):
         return []
     query_aliases = _title_aliases(query_key)
-    exact = []
-    for candidate in candidates:
+    movie_map = display_map is MOVIE_DISPLAY
+    query_numbers = (set(re.findall(r"\d+", norm_text(query_name)))
+                     if movie_map else set())
+
+    def number_ok(candidate):
+        if not movie_map:
+            return True
+        return query_numbers <= set(re.findall(
+            r"\d+", norm_text(display_map.get(candidate[1], ""))))
+
+    alias_keys = _external_alias_keys(query_name)
+    if alias_keys:
+        by_key = {c[1]: c for c in candidates}
+        alias_candidates = []
+        for key in alias_keys:
+            if key not in display_map:
+                continue
+            base = by_key.get(key)
+            cand = (1.0, key, base[2] if base is not None else True)
+            # Explicit aliases are curated, so trust them even when a
+            # localized display title omits an episode/border number.
+            alias_candidates.append(cand)
+        if alias_candidates:
+            return alias_candidates
+
+    def candidate_aliases(candidate):
         key = candidate[1]
         display_key = show_key(display_map.get(key, key))
-        if (query_aliases & _title_aliases(key)
-                or query_aliases & _title_aliases(display_key)):
+        return _title_aliases(key) | _title_aliases(display_key)
+
+    exact = []
+    for candidate in candidates:
+        if query_aliases & candidate_aliases(candidate):
             exact.append(candidate)
     if exact:
         # ``show_key`` intentionally drops most numeric tokens.  That is
         # useful for season labels, but it must not make an unavailable movie
         # sequel (e.g. ``... Stand By Me 3``) resolve to an older movie with
         # the same normalized key.
-        if display_map is MOVIE_DISPLAY:
-            query_numbers = set(re.findall(r"\d+", norm_text(query_name)))
-            exact = [
-                candidate for candidate in exact
-                if query_numbers <= set(re.findall(
-                    r"\d+", norm_text(display_map.get(candidate[1], ""))
-                ))
-            ]
-        return exact
+        exact = [candidate for candidate in exact if number_ok(candidate)]
+        if exact:
+            # An exact base show key (e.g. JoJo, Bleach) may only hold its
+            # first seasons.  If it has no row for the requested season, let
+            # the season-aware prefix fallback find the saga/season-split key.
+            if movie_map or any(candidate[2] for candidate in exact):
+                return exact
     # Prefix fallback for season-split hubs: external metadata says
     # "Dragon Ball Super" season 1, while the site stores each saga as its own
     # key ("dragon ball super god destruction beerus saga"). Only allow it for
     # a candidate that has the requested season, so unrelated titles sharing
     # a first word never match.
-    query_words = query_key.split()
+    query_word_seqs = [tuple(alias.split()) for alias in query_aliases]
     prefix_matches = []
     for candidate in candidates:
-        if len(candidate) < 3 or not candidate[2]:
+        if len(candidate) < 3 or not candidate[2] or not number_ok(candidate):
             continue
         key = candidate[1]
         for value in (key, show_key(display_map.get(key, key))):
-            words = value.split()
-            if (len(words) > len(query_words)
-                    and words[:len(query_words)] == query_words):
+            words = tuple(value.split())
+            matched = False
+            for qwords in query_word_seqs:
+                if (len(words) > len(qwords)
+                        and words[:len(qwords)] == qwords):
+                    matched = True
+                    break
+            if matched:
                 prefix_matches.append(candidate)
                 break
     if prefix_matches:
@@ -3470,10 +3789,30 @@ def _strict_stream_candidates(query_name, candidates, display_map):
         # external title is only the base show name.
         original = [c for c in prefix_matches if "remake" not in c[1]]
         return original or prefix_matches
+    contained = []
+    query_seqs = [alias.split() for alias in query_aliases]
+    for candidate in candidates:
+        if not number_ok(candidate):
+            continue
+        candidate_seqs = [alias.split()
+                          for alias in candidate_aliases(candidate)]
+        matched = False
+        for qseq in query_seqs:
+            for cseq in candidate_seqs:
+                if _token_containment_match(qseq, cseq, movie=movie_map):
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
+            contained.append(candidate)
+    if contained:
+        return contained
     return [
         candidate for candidate in candidates
-        if _normalized_title_similarity(query_name,
-                                        display_map.get(candidate[1], candidate[1])) >= 0.88
+        if number_ok(candidate)
+        and _normalized_title_similarity(
+            query_name, display_map.get(candidate[1], candidate[1])) >= 0.88
     ]
 
 SERIES, MOVIES, FALLBACK, SHOWS, SHOW_DISPLAY, MOVIE_DISPLAY, SHOW_EP_COUNT, SHOW_SEASON_META = load_index()
@@ -3520,9 +3859,10 @@ def gather_episodes(query_name, season, episode):
         return []
     rows = []
     matched_key = None
+    candidates = _inject_alias_candidates(
+        query_name, season, _rank_candidates(q, season)[:10], SHOW_DISPLAY)
     candidates = _strict_stream_candidates(
-        query_name, _rank_candidates(q, season)[:10], SHOW_DISPLAY
-    )
+        query_name, candidates, SHOW_DISPLAY)
     for s, key, _ in candidates:
         matched_key = key
         if season is not None:
@@ -3585,9 +3925,10 @@ def gather_movies(query_name):
     q = show_key(query_name)
     if not q:
         return []
+    candidates = _inject_alias_candidates(
+        query_name, None, _rank_candidates(q, None)[:10], MOVIE_DISPLAY)
     candidates = _strict_stream_candidates(
-        query_name, _rank_candidates(q, None)[:10], MOVIE_DISPLAY
-    )
+        query_name, candidates, MOVIE_DISPLAY)
     for s, key, _ in candidates:
         rows = MOVIES.get(key, [])
         if rows:
@@ -3655,6 +3996,8 @@ def _catalog_query_score(query, title):
     if not query_key or not title_key:
         return 0.0
     if query_key == title_key:
+        return 1.0
+    if _title_aliases(query_key) & _title_aliases(title_key):
         return 1.0
     query_words = query_key.split()
     title_words = title_key.split()
@@ -4017,6 +4360,9 @@ def handle_catalog_request(catalog_type, catalog_id, search, skip, api_key):
 
 def _best_local_title_match(name, type_hint):
     display_map = MOVIE_DISPLAY if type_hint == "movie" else SHOW_DISPLAY
+    for alias_key in _external_alias_keys(name):
+        if alias_key in display_map:
+            return alias_key, 1.0
     query = show_key(name)
     best_key = None
     best_score = 0.0
@@ -4543,6 +4889,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "RareToonsAddon/2.34.8"
     protocol_version = "HTTP/1.1"
 
+    def end_headers(self):
+        self._headers_sent = True
+        return super().end_headers()
+
     def log_message(self, fmt, *args):
         # Keep-alive pings arrive every few minutes; don't drown the real log.
         if args and isinstance(args[0], str):
@@ -5027,12 +5377,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._send({"error": "bad token"}, 400)
                     return
                 zipper = _live_alias(zipper)
-                if serve_direct_go(self, route, zipper):
+                deadline = time.time() + max(5.0, GO_TOTAL_BUDGET)
+                if serve_direct_go(self, route, zipper, deadline=deadline):
                     return
-                fresh = _heal_zipper(zipper)
-                if (fresh and fresh != zipper
-                        and serve_direct_go(self, route, fresh)):
-                    return
+                remaining = deadline - time.time()
+                if remaining > 2.0:
+                    fresh = _heal_zipper_bounded(
+                        zipper, min(6.0, remaining - 1.0))
+                    if (fresh and fresh != zipper
+                            and serve_direct_go(self, route, fresh,
+                                                deadline=deadline)):
+                        return
                 label = {"hc": "HubCloud", "dlb": "DLBeta",
                          "mf": "MediaFire"}[route]
                 self._send({"error": f"{label} stream unavailable"}, 502)
@@ -5048,7 +5403,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not hc_stream.serve(self, zipper):
-                    fresh = _heal_zipper(zipper)
+                    fresh = _heal_zipper_bounded(zipper, 4.0)
                     if (fresh and fresh != zipper
                             and hc_stream.serve(self, fresh)):
                         return
@@ -5065,7 +5420,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not hc_stream.serve(self, zipper):
-                    fresh = _heal_zipper(zipper)
+                    fresh = _heal_zipper_bounded(zipper, 4.0)
                     if (fresh and fresh != zipper
                             and hc_stream.serve(self, fresh)):
                         return
@@ -5082,7 +5437,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not hc_stream.serve(self, zipper):
-                    fresh = _heal_zipper(zipper)
+                    fresh = _heal_zipper_bounded(zipper, 4.0)
                     if (fresh and fresh != zipper
                             and hc_stream.serve(self, fresh)):
                         return
@@ -5099,7 +5454,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not mega_stream.serve(self, zipper):
-                    fresh = _heal_zipper(zipper)
+                    fresh = _heal_zipper_bounded(zipper, 4.0)
                     if (fresh and fresh != zipper
                             and mega_stream.serve(self, fresh)):
                         return
@@ -5119,7 +5474,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not mq_stream._mq_resolve(zipper)[0]:
-                    fresh = _heal_zipper(zipper)
+                    fresh = _heal_zipper_bounded(zipper, 4.0)
                     if fresh and mq_stream.is_zipper_url(fresh):
                         zipper = fresh
                 mq_stream.serve_master(self, zipper)
@@ -5329,7 +5684,7 @@ class Handler(BaseHTTPRequestHandler):
                 # the CDN is unreachable and a second full ladder would just
                 # double the user's wait (the old path could take 35-60 s).
                 if ok is False and (time.time() - t0) < _env_int("HLS_HEAL_BUDGET", 5):
-                    fresh = _heal_zipper(zipper)
+                    fresh = _heal_zipper_bounded(zipper, 4.0)
                     if fresh:
                         with _resolver_lock:
                             _pick_cache.pop((zipper, idx), None)
@@ -5448,6 +5803,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self._send({"error": "not found"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            print(f"[http] {self.command} {self.path.split('?', 1)[0]} "
+                  f"failed: {type(exc).__name__}: {exc}", flush=True)
+            traceback.print_exc()
+            try:
+                if not getattr(self, "_headers_sent", False):
+                    self._send({"error": "stream request failed"}, 502)
+            except Exception:
+                pass
         finally:
             try:
                 delattr(_tl, 'tmdb_key')
