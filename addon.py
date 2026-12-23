@@ -4043,6 +4043,7 @@ def build_meta_preview_fast(key, display_name, type_hint):
         "id": meta_id,
         "type": type_hint,
         "name": tmdb_enriched["name"] if tmdb_enriched and tmdb_enriched.get("name") else display_name,
+        "posterShape": "landscape",
     }
     if tmdb_enriched:
         poster = non_tmdb_poster(tmdb_enriched.get("poster"))
@@ -4090,6 +4091,7 @@ def build_meta_preview(key, display_name, type_hint, tmdb_enriched=None, api_key
         "id": meta_id,
         "type": type_hint,
         "name": tmdb_enriched["name"] if tmdb_enriched and tmdb_enriched.get("name") else display_name,
+        "posterShape": "landscape",
     }
     if tmdb_enriched:
         poster = non_tmdb_poster(tmdb_enriched.get("poster"))
@@ -4394,6 +4396,7 @@ def _cinemeta_only_meta(meta_type, meta_id, source):
         value = source.get(source_key)
         if value:
             meta[target_key] = value
+    meta["posterShape"] = "landscape"
     if meta_type == "series":
         meta["videos"] = []
     return meta
@@ -4488,6 +4491,7 @@ def handle_meta_request(meta_type, meta_id, api_key):
                                 "description": tmdb_enriched.get("overview") or f"{display_name} - via TMDB",
                                 "releaseInfo": tmdb_enriched.get("year"),
                                 "genres": tmdb_enriched.get("genres"),
+                                "posterShape": "landscape",
                             }
                             if type_hint == "series":
                                 full["videos"] = []
