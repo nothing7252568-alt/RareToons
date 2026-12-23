@@ -4242,6 +4242,8 @@ def _series_catalog(search, skip, api_key=None):
         meta["name"] = entry["name"]
         if entry["poster"]:
             meta["poster"] = entry["poster"]
+        meta.pop("_rare_key", None)
+        meta.pop("_tmdb_id", None)
         metas.append(meta)
     return {"metas": metas}
 
@@ -6204,7 +6206,7 @@ def _link_heal_loop():
 # request host, then RENDER_EXTERNAL_URL or a host learned from earlier traffic.
 # The ping is a plain `requests.get` on its own: it never touches the resolver
 # session pool, the TMDB cache or any stream state.
-ADDON_VERSION = "2.34.8"
+ADDON_VERSION = "2.34.9"
 _START_TS = time.time()
 KEEPALIVE = _env_flag("KEEPALIVE", True)
 # Must stay well under the host's idle limit (15 min on Render free).
