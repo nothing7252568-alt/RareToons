@@ -2845,23 +2845,16 @@ def _redirect_direct(handler, url):
 def serve_direct_go(handler, route, zipper):
     """Stable /go/<route>/<token> play URL.
 
-    Re-resolves a fresh, 206-verified signed CDN URL on each play (so a
-    cached Stremio card never holds an expired URL) and 302-redirects the
-    player to it. If resolution fails or the cached link died, heal the
-    zipper and fall back to the addon proxy stream.
+    Re-resolves + 206-verifies a fresh signed CDN URL and 302-redirects the
+    player to it. If the direct URL is not verified (including a connection
+    reset from the CDN probe), immediately fall back to the addon proxy
+    stream instead of waiting on another resolve attempt.
     """
     deadline = time.time() + max(1.0, GO_BUDGET)
     direct_url, _ = hc_stream.resolve_direct(
         zipper, deadline=deadline, max_age=DIRECT_URL_MAX_AGE)
     if direct_url:
         return _redirect_direct(handler, direct_url)
-    fresh = _heal_zipper(zipper)
-    if fresh and fresh != zipper:
-        direct_url, _ = hc_stream.resolve_direct(
-            fresh, deadline=deadline, max_age=0, refresh=True)
-        if direct_url:
-            return _redirect_direct(handler, direct_url)
-        zipper = fresh
     return hc_stream.serve(handler, zipper)
 
 
@@ -4986,6 +4979,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if serve_direct_go(self, route, zipper):
+                    return
+                fresh = _heal_zipper(zipper)
+                if (fresh and fresh != zipper
+                        and serve_direct_go(self, route, fresh)):
                     return
                 label = {"hc": "HubCloud", "dlb": "DLBeta",
                          "mf": "MediaFire"}[route]

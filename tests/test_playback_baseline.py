@@ -334,16 +334,16 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertEqual(rd.call_args.kwargs["max_age"],
                          addon.DIRECT_URL_MAX_AGE)
 
-    def test_go_route_heals_then_falls_back_to_proxy(self):
-        old = "https://animetoonhindi.com/zipper/?url=hc-old"
-        fresh = "https://animetoonhindi.com/zipper/?url=hc-fresh"
+    def test_go_route_falls_back_to_proxy_immediately_when_unverified(self):
+        zipper = "https://animetoonhindi.com/zipper/?url=mf-reset"
         with patch.object(addon.hc_stream, "resolve_direct",
                           return_value=("", "")), \
-             patch.object(addon, "_heal_zipper", return_value=fresh), \
+             patch.object(addon, "_heal_zipper") as heal, \
              patch.object(addon.hc_stream, "serve", return_value=True) as srv:
-            self.assertTrue(addon.serve_direct_go(object(), "hc", old))
+            self.assertTrue(addon.serve_direct_go(object(), "mf", zipper))
         srv.assert_called_once()
-        self.assertEqual(srv.call_args.args[1], fresh)
+        self.assertEqual(srv.call_args.args[1], zipper)
+        heal.assert_not_called()
 
     def test_hubcloud_resolver_helpers(self):
         self.assertEqual(
@@ -425,8 +425,8 @@ class PlaybackBaselineTests(unittest.TestCase):
             with hc_stream._prefix_lock:
                 hc_stream._prefix_cache.pop(zipper, None)
 
-    def test_hc_resolve_direct_reprobes_and_refreshes_stale_candidate(self):
-        zipper = "https://animetoonhindi.com/zipper/?url=direct-refresh-test"
+    def test_hc_resolve_direct_fails_fast_without_refresh_retry(self):
+        zipper = "https://animetoonhindi.com/zipper/?url=direct-failfast-test"
         now = time.time()
         with hc_stream._direct_lock:
             hc_stream._direct_cache[zipper] = (
@@ -437,19 +437,16 @@ class PlaybackBaselineTests(unittest.TestCase):
 
         def fake_resolve(z, refresh=False):
             seen.append(refresh)
-            if refresh:
-                return ["https://cdn.example/new.mkv"], "f.mkv"
             return ["https://cdn.example/old.mkv"], "f.mkv"
 
         try:
             with patch.object(hc_stream, "resolve_candidates",
                               side_effect=fake_resolve), \
                  patch.object(hc_stream, "_probe_direct_url",
-                              side_effect=lambda u:
-                              u.endswith("new.mkv")):
+                              return_value=False):
                 url, _ = hc_stream.resolve_direct(zipper, max_age=60)
-            self.assertEqual(url, "https://cdn.example/new.mkv")
-            self.assertEqual(seen, [False, True])
+            self.assertEqual(url, "")
+            self.assertEqual(seen, [False])
         finally:
             with hc_stream._direct_lock:
                 hc_stream._direct_cache.pop(zipper, None)

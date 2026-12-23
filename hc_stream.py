@@ -536,29 +536,27 @@ def _probe_direct_url(url):
 
 
 def _resolve_direct_job(zipper, refresh=False):
-    for attempt in (0, 1):
-        try:
-            cands, filename = resolve_candidates(
-                zipper, refresh=refresh or attempt > 0)
-        except Exception:
-            cands, filename = [], ""
-        for url in cands[:4]:
-            if _probe_direct_url(url):
-                now = time.time()
-                result = (url, filename or "")
-                with _lock:
-                    ent = _cache.get(zipper)
-                    if ent:
-                        ordered = [url] + [u for u in ent[1] if u != url]
-                        _cache[zipper] = (max(ent[0], now + CACHE_TTL),
-                                          ordered, ent[2])
-                with _direct_lock:
-                    _direct_cache[zipper] = (now + CACHE_TTL, now, result)
-                    while len(_direct_cache) > 1000:
-                        _direct_cache.pop(next(iter(_direct_cache)))
-                return result
-        if refresh:
-            break
+    try:
+        cands, filename = resolve_candidates(zipper, refresh=refresh)
+    except Exception:
+        cands, filename = [], ""
+    for url in cands[:4]:
+        if _probe_direct_url(url):
+            now = time.time()
+            result = (url, filename or "")
+            with _lock:
+                ent = _cache.get(zipper)
+                if ent:
+                    ordered = [url] + [u for u in ent[1] if u != url]
+                    _cache[zipper] = (max(ent[0], now + CACHE_TTL),
+                                      ordered, ent[2])
+            with _direct_lock:
+                _direct_cache[zipper] = (now + CACHE_TTL, now, result)
+                while len(_direct_cache) > 1000:
+                    _direct_cache.pop(next(iter(_direct_cache)))
+            return result
+    # Not verified (connection reset, expired URL, ...): fail fast so /go can
+    # fall back to the addon proxy stream without another full resolve.
     now = time.time()
     with _direct_lock:
         _direct_cache[zipper] = (now + DIRECT_NEG_TTL, now, ("", ""))

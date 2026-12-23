@@ -6,10 +6,11 @@
 - On each play `/go/` resolves and 206-verifies a fresh signed CDN URL and
   returns a `302` redirect to it, so a cached Stremio card never holds an
   expired direct URL. Cached URLs older than `DIRECT_URL_MAX_AGE` (120 s) are
-  re-probed; dead candidates trigger a full refresh and live-link healing.
-- If no direct URL can be verified within `GO_BUDGET` (8 s), `/go/` falls back
-  to the existing addon proxy stream (`/hc`, `/dlb`, `/mf`), which also heals
-  expired links while streaming.
+  re-probed.
+- If the direct URL is not verified (expired link, connection reset, or
+  `GO_BUDGET` expiry), `/go/` immediately falls back to the existing addon
+  proxy stream (`/hc`, `/dlb`, `/mf`), without another direct resolve retry.
+  That proxy path refreshes candidates and heals dead zippers while streaming.
 - Mega stays on `/mg` because its files are AES-CTR encrypted and need the
   addon to decrypt them on the fly; its card carries the same `isBingeable`,
   `bingeGroup` and `filename` fields.
