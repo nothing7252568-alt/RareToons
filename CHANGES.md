@@ -1,3 +1,13 @@
+## Unreleased — fix wrong Rurouni Kenshin S1 mapping
+
+- The old `/hindi/rurouni-kenshin-season-1...` alias now redirects to the
+  Frieren page. Refresh now always fetches the canonical root-level permalink,
+  including during full link-heal crawls, so the alias cannot replace a show
+  with another title again.
+- Repaired `episodes_index.jsonl` with the 24 real Rurouni Kenshin Season 1
+  episodes and fixed the wrong seed/state title mapping. Season 1 now appears
+  in the catalog with its poster and streams.
+
 ## Unreleased — prevent host 502 on slow/dead streams
 
 - Fixed `/go/dlb` (and `/hc`, `/mf`) requests closing the connection with no

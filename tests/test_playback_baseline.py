@@ -1185,6 +1185,17 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertEqual(by_hub[hub_b]["mf"], "mf-only-new")
         self.assertNotIn("hc", by_hub[hub_b])
 
+    def test_crawl_hub_rows_uses_root_permalink_for_legacy_hindi_alias(self):
+        legacy = ("https://www.rareanimes.mov/hindi/"
+                  "rurouni-kenshin-season-1-hindi-episodes-download-hd/")
+        canonical = ("https://www.rareanimes.foo/"
+                     "rurouni-kenshin-season-1-hindi-episodes-download-hd/")
+        with patch.object(refresh_index.C, "fetch",
+                          return_value=(None, None)) as fetch:
+            result = refresh_index.crawl_hub_rows(legacy)
+        fetch.assert_called_once_with(canonical)
+        self.assertEqual(result, (legacy, None, []))
+
     def test_remake_edition_and_dragon_ball_super_mapping(self):
         beerus_site = ("Dragon Ball Super: Beerus (REMAKE) "
                        "Hindi Dubbed Episodes Download HD")

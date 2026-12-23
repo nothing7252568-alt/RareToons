@@ -534,10 +534,14 @@ def parse_fetched_hub(requested_url, html, final_url=None):
 
 def crawl_hub_rows(url):
     """Fetch + parse one hub page; returns (url, rec|None, parsed_rows)."""
-    html, final_url = C.fetch(url)
+    # Legacy /hindi/<slug> aliases can redirect to a different show (for
+    # example the old Rurouni Kenshin S1 alias now lands on Frieren). Always
+    # fetch the canonical root-level permalink for known hub pages.
+    request_url = canonical_hub_url(url) or url
+    html, final_url = C.fetch(request_url)
     if html is None:
         return url, None, []
-    rec = parse_fetched_hub(url, html, final_url)
+    rec = parse_fetched_hub(request_url, html, final_url)
     season_hint = None
     info = rec.get("info") or {}
     m = re.search(r"\d+", str(info.get("season") or ""))
@@ -597,10 +601,15 @@ def run(feed_pages=1, rest_pages=2, max_hubs=8, quiet=False,
     if force_all:
         if old_idx is None:
             old_idx = _read_index_rows()
-        hub_urls = {hub.get("url") for hub in hub_by_key.values()
-                    if isinstance(hub, dict) and hub.get("url")}
-        hub_urls.update(row.get("hub_url") for row in old_idx
-                        if row.get("hub_url"))
+        hub_urls = {
+            canonical_hub_url(hub.get("url")) or hub.get("url")
+            for hub in hub_by_key.values()
+            if isinstance(hub, dict) and hub.get("url")
+        }
+        hub_urls.update(
+            canonical_hub_url(row.get("hub_url")) or row.get("hub_url")
+            for row in old_idx if row.get("hub_url")
+        )
         # Also pick up newly published hub pages in the same cycle, so the
         # full heal doubles as new-content + poster discovery.
         for url in cand:
