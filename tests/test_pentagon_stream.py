@@ -151,16 +151,13 @@ class PentagonStreamTests(unittest.TestCase):
             "mq": None, "hc": None, "dlb": None, "mg": None, "mf": None,
             "pg": PENTA_URL,
         }
-        with patch.object(addon.pentagon_stream, "resolve",
-                          return_value=("https://cdn.example/pentagon.mkv",
-                                        "pentagon.mkv")):
-            streams = addon.resolve_one(
-                row, "https://addon.example", time.time() + 10)
+        streams = addon.resolve_one(
+            row, "https://addon.example", time.time() + 10)
         self.assertEqual(len(streams), 1)
         self.assertIn("[Pentagon]", streams[0]["name"])
-        self.assertEqual(streams[0]["url"],
-                         "https://cdn.example/pentagon.mkv")
-        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], True)
+        self.assertTrue(streams[0]["url"].startswith(
+            "https://addon.example/pg/"))
+        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], False)
         ranked = addon._stream_rank(streams[0])
         mq_rank = addon._stream_rank({"name": "Hindi – [WatchMultQuality]"})
         hc_rank = addon._stream_rank({"name": "Hindi – [HubCloud]"})
@@ -369,22 +366,17 @@ class PentagonStreamTests(unittest.TestCase):
             "mg": None, "mf": None, "pg": PENTA_URL,
         }
         with patch.object(addon.hc_stream, "prefetch"), \
-             patch.object(addon.hc_stream, "start_direct"), \
-             patch.object(addon.hc_stream, "resolve_direct",
-                         side_effect=[("https://cdn.example/hc.mkv", "hc.mkv"),
-                                      ("https://cdn.example/dlb.mkv", "dlb.mkv")]), \
-             patch.object(addon.pentagon_stream, "resolve",
-                         return_value=("https://cdn.example/pg.mkv",
-                                       "pg.mkv")):
+             patch.object(addon.hc_stream, "start_direct"):
             streams = addon.resolve_one(
                 row, "https://addon.example", time.time() + 10)
         hc = next(s for s in streams if "[HubCloud]" in s["name"])
         dlb = next(s for s in streams if "[DLBeta]" in s["name"])
         pg = next(s for s in streams if "[Pentagon]" in s["name"])
-        self.assertEqual(hc["url"], "https://cdn.example/hc.mkv")
-        self.assertEqual(dlb["url"], "https://cdn.example/dlb.mkv")
-        self.assertEqual(pg["url"], "https://cdn.example/pg.mkv")
-        self.assertTrue(pg["behaviorHints"]["notWebReady"])
+        self.assertTrue(hc["url"].startswith("https://addon.example/hc/"))
+        self.assertTrue(dlb["url"].startswith("https://addon.example/dlb/"))
+        self.assertTrue(pg["url"].startswith("https://addon.example/pg/"))
+        self.assertNotIn("/go/", pg["url"])
+        self.assertFalse(pg["behaviorHints"]["notWebReady"])
 
     def test_serve_resumes_after_upstream_drops(self):
         import io
