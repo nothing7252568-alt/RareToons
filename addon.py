@@ -230,7 +230,7 @@ AUTO_REFRESH_SECONDS = max(_env_int("AUTO_REFRESH_SECONDS", 8 * 60), 60)
 SB_TTL = _env_int("SB_TTL", max(AUTO_REFRESH_SECONDS, 30 * 60))  # cache resolved media URLs
 FAIL_TTL = _env_int("FAIL_TTL", 120)        # cache a failed resolution briefly (never 6h)
 PICK_TTL = _env_int("PICK_TTL", AUTO_REFRESH_SECONDS)    # remember the resolved HLS master
-RESOLVE_TIMEOUT = _env_int("RESOLVE_TIMEOUT", 10)
+RESOLVE_TIMEOUT = _env_int("RESOLVE_TIMEOUT", 6)
 UPSTREAM_DOWN_WINDOW = _env_int("UPSTREAM_DOWN_WINDOW", 60)  # circuit breaker window
 
 # ---- latency budget -------------------------------------------------------
@@ -241,9 +241,9 @@ LIST_BUDGET = _env_float("LIST_BUDGET", 2.0)
 # /go/<route>/<token> resolves a fresh signed CDN URL on each play and
 # redirects to it; a stale cached URL is re-probed after DIRECT_URL_MAX_AGE,
 # and the addon proxy stream is the fallback. mq is unchanged.
-GO_BUDGET = _env_float("GO_BUDGET", 8.0)
+GO_BUDGET = _env_float("GO_BUDGET", 5.0)
 GO_FALLBACK_BUDGET = _env_float("GO_FALLBACK_BUDGET", 12.0)
-GO_TOTAL_BUDGET = _env_float("GO_TOTAL_BUDGET", 20.0)
+GO_TOTAL_BUDGET = _env_float("GO_TOTAL_BUDGET", 12.0)
 DIRECT_URL_MAX_AGE = _env_float("DIRECT_URL_MAX_AGE", 120.0)
 # PREFETCH_ENABLED controls background MultiQuality HLS warming.
 PREFETCH_ENABLED = _env_flag("PREFETCH_ENABLED", True)

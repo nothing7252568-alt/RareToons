@@ -32,9 +32,9 @@ import mq_stream
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-RESOLVE_TIMEOUT = 15
-RESOLVE_BUDGET = 18.0
-SERVE_BUDGET = 15.0
+RESOLVE_TIMEOUT = 10
+RESOLVE_BUDGET = 12.0
+SERVE_BUDGET = 10.0
 NEG_TTL = 15.0
 CACHE_TTL = 300
 _B64_RE = r"[A-Za-z0-9_\-]+"

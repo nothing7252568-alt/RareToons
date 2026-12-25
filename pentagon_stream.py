@@ -32,9 +32,9 @@ import mq_stream
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-RESOLVE_TIMEOUT = 20
-RESOLVE_BUDGET = 20.0
-SERVE_BUDGET = 20.0
+RESOLVE_TIMEOUT = 12
+RESOLVE_BUDGET = 12.0
+SERVE_BUDGET = 12.0
 CACHE_TTL = 300
 NEG_TTL = 15
 _B64_RE = r"[A-Za-z0-9_\-]+"
@@ -80,8 +80,8 @@ CACHE_TTL = max(30.0, _env_float("PG_CACHE_TTL", CACHE_TTL))
 # The Pentagon page rate-limits bursts of action=go requests. Space requests
 # and retry 429 / "Too many download requests" answers instead of treating
 # the server as dead.
-MIN_API_INTERVAL = max(0.0, _env_float("PG_MIN_INTERVAL", 1.0))
-RATE_LIMIT_WAIT = max(0.0, _env_float("PG_RATE_LIMIT_WAIT", 3.0))
+MIN_API_INTERVAL = max(0.0, _env_float("PG_MIN_INTERVAL", 0.5))
+RATE_LIMIT_WAIT = max(0.0, _env_float("PG_RATE_LIMIT_WAIT", 2.0))
 # After a server fails (500 or network error), skip it for a short time so
 # later links do not each wait on the same broken server.
 SERVER_COOLDOWN = max(0.0, _env_float("PG_SERVER_COOLDOWN", 60.0))
