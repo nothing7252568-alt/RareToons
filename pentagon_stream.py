@@ -552,7 +552,7 @@ def clear_cache():
         _prefix_cache.clear()
 
 
-_prefetch_pool = cf.ThreadPoolExecutor(max_workers=4,
+_prefetch_pool = cf.ThreadPoolExecutor(max_workers=8,
                                        thread_name_prefix="pg-warm")
 
 
