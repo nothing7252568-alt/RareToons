@@ -197,6 +197,49 @@ class PentagonStreamTests(unittest.TestCase):
         self.assertEqual(url, good)
         self.assertEqual(session.posted, ["gofile", "gofile"])
 
+    def test_server_500_falls_back_without_retrying_it(self):
+        good = "https://p1.example/fallback.mkv"
+        session = _Session(
+            server_replies={
+                "gofile": {"status": 500},
+                "pixeldrain": {"data": {"ok": True, "url": good}},
+            },
+            probe_replies={
+                good: {"status_code": 206,
+                       "headers": {"Content-Type": "video/mp4"}},
+            })
+        with patch.object(pentagon_stream, "MIN_API_INTERVAL", 0), \
+             patch.object(pentagon_stream.requests, "Session",
+                          return_value=session):
+            url, _ = pentagon_stream._resolve_job(
+                PENTA_URL, time.time() + 20)
+        self.assertEqual(url, good)
+        self.assertEqual(session.posted, ["gofile", "pixeldrain"])
+
+    def test_pixeldrain_page_redirect_rewrites_to_api_file(self):
+        wrapper = "https://rt.example/pixeltoken"
+        page = "https://pixeldrain.com/u/abc123"
+        api = "https://pixeldrain.com/api/file/abc123?download"
+        session = _Session(
+            server_replies={
+                "gofile": {"status": 500},
+                "pixeldrain": {"data": {"ok": True, "url": wrapper}},
+            },
+            probe_replies={
+                wrapper: {"status_code": 302,
+                          "headers": {"Location": page}},
+                api: {"status_code": 206,
+                      "headers": {"Content-Type": "video/x-matroska"}},
+            })
+        with patch.object(pentagon_stream, "MIN_API_INTERVAL", 0), \
+             patch.object(pentagon_stream.requests, "Session",
+                          return_value=session):
+            url, filename = pentagon_stream._resolve_job(
+                PENTA_URL, time.time() + 20)
+        self.assertEqual(url, api)
+        self.assertEqual(filename, "Test Episode.mkv")
+        self.assertEqual(session.posted, ["gofile", "pixeldrain"])
+
     def test_go_pg_heals_dead_link_and_redirects_fresh_one(self):
         fresh = "https://animetoonhindi.com/pentagon/?url=pentaFRESH123"
 

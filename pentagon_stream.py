@@ -266,11 +266,8 @@ def _post_api(session, url, payload, headers, deadline):
             continue
         if isinstance(data, dict):
             return data, limited
-        if status >= 500 and attempt < 2:
-            remaining = deadline - time.time()
-            if remaining > 1.0:
-                time.sleep(min(1.0, remaining - 0.5))
-                continue
+        # A broken/500 server must fall through to the next server at once;
+        # retrying it would burn the resolve budget before fallback.
         return None, limited
     return None, limited or True
 
@@ -337,30 +334,74 @@ def _is_media_ctype(ctype):
             or "matroska" in ctype or "mp4" in ctype)
 
 
+_PIXELDRAIN_PAGE_RE = re.compile(r"^/(?:u|file)/([A-Za-z0-9_-]+)/?$")
+
+
+def _normalize_media_url(url):
+    """Turn a Pixeldrain file page (/u/<id>) into its direct file URL."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        m = _PIXELDRAIN_PAGE_RE.match(parsed.path or "")
+        if host in ("pixeldrain.com", "www.pixeldrain.com") and m:
+            return f"https://pixeldrain.com/api/file/{m.group(1)}?download"
+    except Exception:
+        pass
+    return url
+
+
+def _probe_media(session, url, deadline):
+    """Return the working direct media URL, or "" when the probe fails.
+
+    Redirects are followed manually so a Pixeldrain /u/<id> page can be
+    rewritten to /api/file/<id>?download before the page request. Some
+    networks reset the /u/<id> page connection even though the API file works.
+    """
+    current = _normalize_media_url(url)
+    for _ in range(5):
+        remaining = deadline - time.time()
+        if remaining <= 0.3:
+            return ""
+        resp = None
+        try:
+            resp = session.get(
+                current,
+                headers={"User-Agent": UA, "Accept": "*/*",
+                         "Referer": "https://animetoonhindi.com/",
+                         "Range": "bytes=0-1023"},
+                timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)),
+                allow_redirects=False, stream=True)
+            status = resp.status_code
+            headers = resp.headers or {}
+            ctype = headers.get("Content-Type") or ""
+            if status in (301, 302, 303, 307, 308):
+                location = (headers.get("Location") or "").strip()
+                if not location:
+                    return ""
+                nxt = _normalize_media_url(urljoin(current, location))
+                if nxt == current:
+                    return ""
+                current = nxt
+                continue
+            if status not in (200, 206):
+                return ""
+            if not _is_media_ctype(ctype):
+                return ""
+            return current
+        except Exception:
+            return ""
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+    return ""
+
+
 def _probe(session, url, deadline):
     """True when the URL answers a real media byte range (not HTML/error)."""
-    remaining = deadline - time.time()
-    if remaining <= 0.3:
-        return False
-    resp = None
-    try:
-        resp = session.get(
-            url,
-            headers={"User-Agent": UA, "Accept": "*/*",
-                     "Referer": "https://animetoonhindi.com/",
-                     "Range": "bytes=0-1023"},
-            timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)),
-            allow_redirects=True, stream=True)
-        ctype = resp.headers.get("Content-Type") or ""
-        if resp.status_code not in (200, 206):
-            return False
-        if not _is_media_ctype(ctype):
-            return False
-        return True
-    except Exception:
-        return False
-    finally:
-        _close_response(resp)
+    return bool(_probe_media(session, url, deadline))
 
 
 def _resolve_job(pentagon_url, deadline):
@@ -388,8 +429,9 @@ def _resolve_job(pentagon_url, deadline):
                 break
             if not url:
                 continue
-            if _probe(session, url, deadline):
-                return url, filename
+            direct_url = _probe_media(session, url, deadline)
+            if direct_url:
+                return direct_url, filename
         return "", ""
     finally:
         try:
