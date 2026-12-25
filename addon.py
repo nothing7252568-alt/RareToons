@@ -3028,8 +3028,12 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     if hc_zipper and mq_stream.is_zipper_url(hc_zipper):
         hc_stream.prefetch(hc_zipper)
         if public_base:
-            url = (f"{public_base}/hc/"
-                   f"{hc_stream.encode_token(hc_zipper)}.mkv")
+            if multi_audio:
+                url = (f"{public_base}/hc/"
+                       f"{hc_stream.encode_token(hc_zipper)}.mkv")
+            else:
+                url = (f"{public_base}/go/hc/"
+                       f"{hc_stream.encode_token(hc_zipper)}.mkv")
         else:
             url = _go_stream_url(public_base, "hc", hc_zipper)
         if url and url not in seen:
@@ -3056,8 +3060,12 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
             continue
         hc_stream.prefetch(zip_)
         if public_base:
-            url = (f"{public_base}/{route}/"
-                   f"{hc_stream.encode_token(zip_)}.mkv")
+            if multi_audio:
+                url = (f"{public_base}/{route}/"
+                       f"{hc_stream.encode_token(zip_)}.mkv")
+            else:
+                url = (f"{public_base}/go/{route}/"
+                       f"{hc_stream.encode_token(zip_)}.mkv")
         else:
             url = _go_stream_url(public_base, route, zip_)
         if not url or url in seen:
@@ -3106,7 +3114,10 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     if (pg_link and public_base
             and pentagon_stream.is_pentagon_url(pg_link)):
         pg_tok = pentagon_stream.encode_token(pg_link)
-        url = f"{public_base}/pg/{pg_tok}.mkv"
+        if multi_audio:
+            url = f"{public_base}/pg/{pg_tok}.mkv"
+        else:
+            url = f"{public_base}/go/pg/{pg_tok}.mkv"
         if url not in seen:
             seen.add(url)
             studio = (dub or row.get("studio") or row.get("provider")

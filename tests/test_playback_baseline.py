@@ -281,7 +281,7 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertTrue(ranked[0]["url"].startswith("https://addon.example/mq/"))
         self.assertIn("[HubCloud]", ranked[1]["name"])
         self.assertTrue(ranked[1]["url"].startswith(
-            "https://addon.example/hc/"))
+            "https://addon.example/go/hc/"))
         self.assertTrue(ranked[1]["url"].endswith(".mkv"))
         self.assertFalse(ranked[1]["behaviorHints"]["notWebReady"])
         self.assertTrue(ranked[1]["behaviorHints"]["isBingeable"])
@@ -303,7 +303,7 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertEqual(len(streams), 1)
         self.assertIn("[HubCloud]", streams[0]["name"])
         self.assertTrue(streams[0]["url"].startswith(
-            "https://addon.example/hc/"))
+            "https://addon.example/go/hc/"))
         self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], False)
 
     def test_go_route_redirects_to_fresh_direct_url(self):
@@ -710,11 +710,11 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertTrue(any("[Mega]" in n for n in names))
         by_name = {s["name"].split(" – ")[-1]: s for s in streams}
         self.assertTrue(by_name["[HubCloud]"]["url"].startswith(
-            "https://addon.example/hc/"))
+            "https://addon.example/go/hc/"))
         self.assertTrue(by_name["[DLBeta]"]["url"].startswith(
-            "https://addon.example/dlb/"))
+            "https://addon.example/go/dlb/"))
         self.assertTrue(by_name["[MediaFire]"]["url"].startswith(
-            "https://addon.example/mf/"))
+            "https://addon.example/go/mf/"))
         self.assertEqual(by_name["[MediaFire]"]["behaviorHints"]
                          ["filename"], "S01E01.mkv")
         self.assertFalse(by_name["[HubCloud]"]["behaviorHints"]
