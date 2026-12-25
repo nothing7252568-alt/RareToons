@@ -74,9 +74,26 @@ def _env_float(key, default):
         return default
 
 
+def _env_int(key, default):
+    try:
+        return int(os.environ.get(key) or default)
+    except Exception:
+        return default
+
+
 RESOLVE_BUDGET = max(4.0, _env_float("PG_RESOLVE_BUDGET", RESOLVE_BUDGET))
 SERVE_BUDGET = max(4.0, _env_float("PG_SERVE_BUDGET", SERVE_BUDGET))
 CACHE_TTL = max(30.0, _env_float("PG_CACHE_TTL", CACHE_TTL))
+
+# Warm the first bytes so playback opens fast, like HubCloud.
+PREFIX_BYTES = max(0, _env_int("PG_PREFIX_KB", 512)) * 1024
+PREFIX_MAX = max(4, _env_int("PG_PREFIX_MAX", 64))
+_PG_CHUNK = 32 * 1024
+_pg_prefetching = set()
+_pg_prefetch_lock = threading.Lock()
+_prefix_cache = {}
+_prefix_lock = threading.Lock()
+
 # The Pentagon page rate-limits bursts of action=go requests. Space requests
 # and retry 429 / "Too many download requests" answers instead of treating
 # the server as dead.
@@ -531,21 +548,86 @@ def clear_cache():
         _neg_cache.clear()
     with _server_lock:
         _server_cooldown_until.clear()
+    with _prefix_lock:
+        _prefix_cache.clear()
 
 
 _prefetch_pool = cf.ThreadPoolExecutor(max_workers=4,
                                        thread_name_prefix="pg-warm")
 
 
+def _prefetch_job(pentagon_url):
+    try:
+        if PREFIX_BYTES > 0 and _prefix_get(pentagon_url) is not None:
+            return
+        url, filename = resolve(pentagon_url)
+        if not url:
+            return
+        if PREFIX_BYTES <= 0:
+            return
+        resp = None
+        try:
+            headers = _pg_stream_headers(url, f"bytes=0-{PREFIX_BYTES - 1}")
+            resp = _stream_get(url, headers)
+            ctype_raw = (resp.headers.get("Content-Type") or "").lower()
+            if resp.status_code not in (200, 206) or "text/html" in ctype_raw:
+                return
+            total = 0
+            crange = resp.headers.get("Content-Range") or ""
+            m = re.search(r"/(\d+)\s*$", crange)
+            if m:
+                total = int(m.group(1))
+            else:
+                cl = resp.headers.get("Content-Length") or ""
+                if cl.isdigit():
+                    total = int(cl)
+            body_ctype = _content_type(resp.headers.get("Content-Type"), filename)
+            data = bytearray()
+            for chunk in resp.iter_content(_PG_CHUNK):
+                if not chunk:
+                    continue
+                data.extend(chunk)
+                if len(data) > PREFIX_BYTES:
+                    del data[PREFIX_BYTES:]
+                _prefix_put(pentagon_url, {
+                    "expires": time.time() + CACHE_TTL,
+                    "data": bytes(data),
+                    "total": total or len(data),
+                    "ctype": body_ctype,
+                    "url": url,
+                    "filename": filename,
+                })
+                if len(data) >= PREFIX_BYTES:
+                    break
+            if not data:
+                return
+        except Exception:
+            return
+        finally:
+            _close_response(resp)
+            with _pg_prefetch_lock:
+                _pg_prefetching.discard(pentagon_url)
+    except Exception:
+        return
+    finally:
+        with _pg_prefetch_lock:
+            _pg_prefetching.discard(pentagon_url)
+
+
 def prefetch(pentagon_url):
-    """Warm the resolved direct URL in the background before playback."""
+    """Warm the resolved direct URL and first bytes in the background."""
     pentagon_url = normalize_pentagon_url(pentagon_url or "")
     if not is_pentagon_url(pentagon_url):
         return None
+    with _pg_prefetch_lock:
+        if pentagon_url in _pg_prefetching:
+            return None
+        _pg_prefetching.add(pentagon_url)
     try:
-        _prefetch_pool.submit(resolve, pentagon_url)
+        _prefetch_pool.submit(_prefetch_job, pentagon_url)
     except RuntimeError:
-        pass
+        with _pg_prefetch_lock:
+            _pg_prefetching.discard(pentagon_url)
     return None
 
 
@@ -670,6 +752,127 @@ def _send_upstream(handler, upstream, filename, url="", base_headers=None):
         resp = nxt
 
 
+def _pg_stream_headers(url, rng=None):
+    headers = {"User-Agent": UA, "Accept": "*/*",
+               "Referer": "https://animetoonhindi.com/"}
+    if rng:
+        headers["Range"] = rng
+    return headers
+
+
+def _prefix_get(pentagon_url):
+    now = time.time()
+    with _prefix_lock:
+        entry = _prefix_cache.get(pentagon_url)
+        if not entry:
+            return None
+        if entry["expires"] <= now:
+            _prefix_cache.pop(pentagon_url, None)
+            return None
+        return entry
+
+
+def _prefix_put(pentagon_url, entry):
+    with _prefix_lock:
+        _prefix_cache.pop(pentagon_url, None)
+        _prefix_cache[pentagon_url] = entry
+        while len(_prefix_cache) > PREFIX_MAX:
+            _prefix_cache.pop(next(iter(_prefix_cache)))
+
+
+def _pump_continuation_pg(handler, url, next_offset, end):
+    resp = None
+    try:
+        headers = _pg_stream_headers(url, f"bytes={next_offset}-{end}")
+        resp = _stream_get(url, headers)
+        if resp.status_code not in (206, 200):
+            return
+        if resp.status_code == 200 and next_offset > 0:
+            return
+        remaining = end - next_offset + 1
+        first = True
+        for chunk in resp.iter_content(_PG_CHUNK):
+            if not chunk:
+                continue
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            handler.wfile.write(chunk)
+            if first:
+                try:
+                    handler.wfile.flush()
+                except Exception:
+                    pass
+                first = False
+            remaining -= len(chunk)
+            if remaining <= 0:
+                break
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    except Exception:
+        pass
+    finally:
+        _close_response(resp)
+
+
+def _serve_prefix(handler, pentagon_url, rng):
+    entry = _prefix_get(pentagon_url)
+    if not entry:
+        return False
+    data = entry["data"]
+    total = entry["total"]
+    if not data or total <= 0:
+        return False
+    m = re.match(r"\s*bytes=(\d*)-(\d*)\s*$", rng or "")
+    if rng and not m:
+        return False
+    if m and not m.group(1) and m.group(2):
+        return False
+    if m:
+        start = int(m.group(1) or 0)
+        end = int(m.group(2)) if m.group(2) else total - 1
+    else:
+        start, end = 0, total - 1
+    if start >= total:
+        handler.send_response(416)
+        handler.send_header("Content-Range", f"bytes */{total}")
+        handler.send_header("Content-Length", "0")
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.end_headers()
+        return True
+    end = min(end, total - 1)
+    if start >= len(data):
+        return False
+    handler.send_response(206 if rng else 200)
+    handler.send_header("Content-Type", entry["ctype"])
+    if rng:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+    handler.send_header("Content-Length", str(end - start + 1))
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Headers", "*")
+    handler.send_header(
+        "Access-Control-Expose-Headers",
+        "Content-Range, Content-Length, Accept-Ranges")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.send_header("X-Accel-Expires", "0")
+    handler.end_headers()
+    if getattr(handler, "_is_head", False):
+        return True
+    try:
+        first_end = min(end + 1, len(data))
+        handler.wfile.write(data[start:first_end])
+        try:
+            handler.wfile.flush()
+        except Exception:
+            pass
+        if end + 1 > len(data):
+            _pump_continuation_pg(handler, entry["url"], len(data), end)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    return True
+
+
 def serve(handler, pentagon_url, deadline=None):
     """Proxy the Pentagon direct file for one /go/pg or /pg request.
 
@@ -683,6 +886,11 @@ def serve(handler, pentagon_url, deadline=None):
     if deadline is None:
         deadline = time.time() + SERVE_BUDGET
     rng = (handler.headers.get("Range") or "").strip()
+    try:
+        if _serve_prefix(handler, pentagon_url, rng):
+            return True
+    except Exception:
+        pass
     for attempt in (0, 1):
         if time.time() >= deadline - 0.2:
             break
@@ -690,12 +898,8 @@ def serve(handler, pentagon_url, deadline=None):
                                 deadline=deadline)
         if not url:
             continue
-        headers = {
-            "User-Agent": UA,
-            "Accept": "*/*",
-            "Referer": "https://animetoonhindi.com/",
-        }
-        if rng:
+        headers = _pg_stream_headers(url, rng or None)
+        if rng and "Range" not in headers:
             headers["Range"] = rng
         upstream = None
         try:
