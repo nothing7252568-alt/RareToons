@@ -115,7 +115,7 @@ import mq_stream  # noqa: E402
 import pentagon_stream  # noqa: E402
 from hub_dedupe import prune_superseded_rows  # noqa: E402
 from live_links import LiveLinks  # noqa: E402
-from site_config import SITE_ROOT, is_rare_site_host  # noqa: E402
+from site_config import SITE_ROOT, is_rare_site_host, canonical_site_url  # noqa: E402
 from durable_store import (  # noqa: E402
     is_configured as _durable_store_enabled,
     restore_startup_files,
@@ -860,7 +860,12 @@ POSTERS_FILE = ROOT / "posters.json"
 def _load_poster_data():
     try:
         value = json.loads(POSTERS_FILE.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
+        if not isinstance(value, dict):
+            return {}
+        # Canonicalise legacy poster hosts (.mov/.fans/...) to the current
+        # host so posters are not lost when an old mirror is down.
+        return {k: canonical_site_url(v) if isinstance(v, str) else v
+                for k, v in value.items()}
     except (OSError, ValueError):
         return {}
 
