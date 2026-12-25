@@ -264,7 +264,7 @@ _LIVE = LiveLinks(
     parse_rows=lambda *a: _live_parse_rows(*a),
     identity_of=lambda row: _live_identity(row),
     hub_ttl=_env_int("LIVE_HUB_TTL", AUTO_REFRESH_SECONDS),
-    fail_ttl=_env_int("LIVE_FAIL_TTL", 300),
+    fail_ttl=_env_int("LIVE_FAIL_TTL", 120),
     alias_ttl=_env_int("LIVE_ALIAS_TTL", AUTO_REFRESH_SECONDS),
     max_hubs=_env_int("LIVE_MAX_HUBS", 3),
     log=lambda msg: print(msg, flush=True),
@@ -3102,6 +3102,8 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
 
     # Pentagon direct stream: PixelDrain -> Pentagon -> Magnum -> Phantom.
     pg_link = _live_alias((row.get("pg") or "").strip())
+    if pg_link and pentagon_stream.is_pentagon_url(pg_link):
+        pentagon_stream.prefetch(pg_link)
     if (pg_link and public_base
             and pentagon_stream.is_pentagon_url(pg_link)):
         pg_tok = pentagon_stream.encode_token(pg_link)
@@ -5509,7 +5511,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 pg_url = _live_alias(pg_url)
                 if not pentagon_stream.serve(self, pg_url):
-                    fresh = _heal_zipper_bounded(pg_url, 4.0)
+                    fresh = _heal_zipper_bounded(pg_url, 2.0)
                     if (fresh and fresh != pg_url
                             and pentagon_stream.is_pentagon_url(fresh)
                             and pentagon_stream.serve(self, fresh)):
@@ -5527,7 +5529,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not hc_stream.serve(self, zipper):
-                    fresh = _heal_zipper_bounded(zipper, 4.0)
+                    fresh = _heal_zipper_bounded(zipper, 2.0)
                     if (fresh and fresh != zipper
                             and hc_stream.serve(self, fresh)):
                         return
@@ -5544,7 +5546,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not hc_stream.serve(self, zipper):
-                    fresh = _heal_zipper_bounded(zipper, 4.0)
+                    fresh = _heal_zipper_bounded(zipper, 2.0)
                     if (fresh and fresh != zipper
                             and hc_stream.serve(self, fresh)):
                         return
@@ -5561,7 +5563,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not hc_stream.serve(self, zipper):
-                    fresh = _heal_zipper_bounded(zipper, 4.0)
+                    fresh = _heal_zipper_bounded(zipper, 2.0)
                     if (fresh and fresh != zipper
                             and hc_stream.serve(self, fresh)):
                         return
@@ -5578,7 +5580,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not mega_stream.serve(self, zipper):
-                    fresh = _heal_zipper_bounded(zipper, 4.0)
+                    fresh = _heal_zipper_bounded(zipper, 2.0)
                     if (fresh and fresh != zipper
                             and mega_stream.serve(self, fresh)):
                         return
@@ -5598,7 +5600,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 zipper = _live_alias(zipper)
                 if not mq_stream._mq_resolve(zipper)[0]:
-                    fresh = _heal_zipper_bounded(zipper, 4.0)
+                    fresh = _heal_zipper_bounded(zipper, 2.0)
                     if fresh and mq_stream.is_zipper_url(fresh):
                         zipper = fresh
                 mq_stream.serve_master(self, zipper)
@@ -5808,7 +5810,7 @@ class Handler(BaseHTTPRequestHandler):
                 # the CDN is unreachable and a second full ladder would just
                 # double the user's wait (the old path could take 35-60 s).
                 if ok is False and (time.time() - t0) < _env_int("HLS_HEAL_BUDGET", 5):
-                    fresh = _heal_zipper_bounded(zipper, 4.0)
+                    fresh = _heal_zipper_bounded(zipper, 2.0)
                     if fresh:
                         with _resolver_lock:
                             _pick_cache.pop((zipper, idx), None)

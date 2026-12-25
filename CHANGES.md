@@ -1,3 +1,13 @@
+## Unreleased — faster Multi Audio open and expired-URL healing
+
+- Pentagon Multi Audio rows now warm their resolved direct URL in the
+  background (prefetch), so playback opens faster.
+- Expired direct-URL negative caches and failed-link retry windows are
+  shorter, so dead links are re-probed and healed sooner instead of
+  staying expired.
+- Healing timeouts on playback are shorter (2s) while healing continues
+  in the background, so expired links are replaced without long waits.
+
 ## Unreleased — fix Multi Audio playback stalls
 
 - Multi Audio / Dual Audio cards now use the addon proxy routes (`/hc/`,

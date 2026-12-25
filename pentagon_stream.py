@@ -17,6 +17,7 @@ to the next server in the list.
 """
 
 import base64
+import concurrent.futures as cf
 import json
 import os
 import re
@@ -530,6 +531,22 @@ def clear_cache():
         _neg_cache.clear()
     with _server_lock:
         _server_cooldown_until.clear()
+
+
+_prefetch_pool = cf.ThreadPoolExecutor(max_workers=4,
+                                       thread_name_prefix="pg-warm")
+
+
+def prefetch(pentagon_url):
+    """Warm the resolved direct URL in the background before playback."""
+    pentagon_url = normalize_pentagon_url(pentagon_url or "")
+    if not is_pentagon_url(pentagon_url):
+        return None
+    try:
+        _prefetch_pool.submit(resolve, pentagon_url)
+    except RuntimeError:
+        pass
+    return None
 
 
 # ----------------------------------------------------------------- playback --

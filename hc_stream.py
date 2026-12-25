@@ -91,7 +91,7 @@ _direct_inflight = {}
 _direct_lock = threading.Lock()
 _direct_pool = cf.ThreadPoolExecutor(max_workers=8,
                                      thread_name_prefix="hc-direct")
-DIRECT_NEG_TTL = 30
+DIRECT_NEG_TTL = 15
 _prefix_cache = {}          # zipper -> dict(expires, data, total, ctype, url, filename)
 _prefix_lock = threading.Lock()
 _prefetch_pool = cf.ThreadPoolExecutor(max_workers=4,
