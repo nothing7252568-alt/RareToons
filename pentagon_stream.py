@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Pentagon direct-file stream pipeline.
+
+Hub pages carry ``https://animetoonhindi.com/pentagon/?url=<code>`` links.
+Each Pentagon page lists six download servers. Only four are supported, in
+this fallback order:
+
+    1. Magnum      (page label "Magnum",      API srv="gofile")
+    2. PixelDrain  (page label "PixelDrain",  API srv="pixeldrain")
+    3. Pentagon    (page label "Pentagon",    API srv="pentagon")
+    4. Phantom     (page label "Phantom",     API srv="buzzheavier")
+
+Telegram and VikingFile are never used. A server is accepted only after a
+real media byte-range probe succeeds; a dead or HTML answer falls through
+to the next server in the list.
+"""
+
+import base64
+import json
+import os
+import re
+import threading
+import time
+from urllib.parse import parse_qs, urljoin, urlparse
+
+import requests
+from requests.adapters import HTTPAdapter
+
+import mq_stream
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+RESOLVE_TIMEOUT = 20
+RESOLVE_BUDGET = 20.0
+SERVE_BUDGET = 20.0
+CACHE_TTL = 300
+NEG_TTL = 15
+_B64_RE = r"[A-Za-z0-9_\-]+"
+
+# Page labels/API server order: Magnum -> PixelDrain -> Pentagon -> Phantom.
+SERVERS = ("gofile", "pixeldrain", "pentagon", "buzzheavier")
+SERVER_NAMES = {
+    "gofile": "Magnum",
+    "pixeldrain": "PixelDrain",
+    "pentagon": "Pentagon",
+    "buzzheavier": "Phantom",
+}
+
+VIDEO_TYPES = {
+    ".mkv": "video/x-matroska",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".m4v": "video/x-m4v",
+    ".ts": "video/mp2t",
+}
+VIDEO_EXT_RE = re.compile(r"\.(mkv|mp4|webm|mov|avi|m4v|ts)(?:\?|$)", re.I)
+_CFG_RE = re.compile(r"window\.PENTAGON_DL\s*=\s*")
+_CHUNK = 32 * 1024
+
+_cache = {}          # pentagon URL -> (expires, direct_url, filename)
+_neg_cache = {}      # pentagon URL -> expires
+_inflight = {}
+_lock = threading.Lock()
+
+
+def _env_float(key, default):
+    try:
+        return float(os.environ.get(key) or default)
+    except Exception:
+        return default
+
+
+RESOLVE_BUDGET = max(4.0, _env_float("PG_RESOLVE_BUDGET", RESOLVE_BUDGET))
+SERVE_BUDGET = max(4.0, _env_float("PG_SERVE_BUDGET", SERVE_BUDGET))
+CACHE_TTL = max(30.0, _env_float("PG_CACHE_TTL", CACHE_TTL))
+
+
+# ------------------------------------------------------------- session pool --
+_sessions = []
+_sessions_lock = threading.Lock()
+_SESSIONS_MAX = 8
+
+
+def _new_session():
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA})
+    adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _checkout_session():
+    with _sessions_lock:
+        if _sessions:
+            return _sessions.pop()
+    return _new_session()
+
+
+def _checkin_session(session):
+    if session is None:
+        return
+    with _sessions_lock:
+        if len(_sessions) < _SESSIONS_MAX:
+            _sessions.append(session)
+            return
+    try:
+        session.close()
+    except Exception:
+        pass
+
+
+def _close_response(resp):
+    if resp is None:
+        return
+    session = getattr(resp, "_pg_session", None)
+    try:
+        resp.close()
+    finally:
+        if session is not None:
+            _checkin_session(session)
+
+
+# ------------------------------------------------------------------- URLs ---
+def normalize_pentagon_url(url):
+    return mq_stream.normalize_provider_url(str(url or "").strip())
+
+
+def is_pentagon_url(url):
+    """True only for current-provider /pentagon/?url=<code> pages."""
+    try:
+        parsed = urlparse(normalize_pentagon_url(url))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        path = (parsed.path or "").rstrip("/").lower()
+        code = (parse_qs(parsed.query).get("url") or [""])[0].strip()
+        return (parsed.scheme.lower() == "https"
+                and host in mq_stream.CURRENT_PROVIDER_HOSTS
+                and path == "/pentagon"
+                and not parsed.username and not parsed.password
+                and parsed.port in (None, 443)
+                and bool(re.fullmatch(r"[A-Za-z0-9_.-]+", code)))
+    except Exception:
+        return False
+
+
+def encode_token(url):
+    return base64.urlsafe_b64encode(str(url or "").encode()).decode().rstrip("=")
+
+
+def decode_token(tok):
+    try:
+        url = base64.urlsafe_b64decode(
+            (tok + "=" * (-len(tok) % 4)).encode()).decode("utf-8")
+    except Exception:
+        return ""
+    url = normalize_pentagon_url(url)
+    return url if is_pentagon_url(url) else ""
+
+
+# --------------------------------------------------------------- resolution --
+def _media_headers(pentagon_url, extra=None):
+    headers = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": pentagon_url or "https://animetoonhindi.com/",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _page_config(session, pentagon_url, deadline):
+    remaining = deadline - time.time()
+    if remaining <= 0.3:
+        return None
+    try:
+        r = session.get(
+            pentagon_url, headers=_media_headers("https://animetoonhindi.com/"),
+            timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)),
+            allow_redirects=True)
+    except Exception:
+        return None
+    if r.status_code != 200 or not r.text:
+        return None
+    m = _CFG_RE.search(r.text)
+    if not m:
+        return None
+    try:
+        cfg, _ = json.JSONDecoder().raw_decode(r.text[m.end():].lstrip())
+    except Exception:
+        return None
+    if not isinstance(cfg, dict) or not cfg.get("code"):
+        return None
+    endpoint = urljoin(pentagon_url, str(cfg.get("endpoint") or
+                                         "/pentagon/download.php"))
+    host = (urlparse(endpoint).hostname or "").lower()
+    if host not in mq_stream.CURRENT_PROVIDER_HOSTS:
+        return None
+    cfg["_endpoint"] = endpoint
+    return cfg
+
+
+def _fresh_token(session, cfg, pentagon_url, deadline):
+    remaining = deadline - time.time()
+    if remaining <= 0.3:
+        return None
+    try:
+        r = session.post(
+            cfg["_endpoint"] + "?action=fresh_token",
+            json={"id": cfg.get("code")},
+            headers=_media_headers(pentagon_url,
+                                   {"Content-Type": "application/json"}),
+            timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)))
+        data = r.json()
+    except Exception:
+        return None
+    if (isinstance(data, dict) and data.get("ok") and data.get("ts")
+            and data.get("tok")):
+        return data["ts"], data["tok"]
+    return None
+
+
+def _request_server_url(session, cfg, pentagon_url, srv, deadline):
+    remaining = deadline - time.time()
+    if remaining <= 0.3:
+        return ""
+    payload = {
+        "id": cfg.get("code"),
+        "srv": srv,
+        "purpose": "download",
+        "refresh": False,
+        "ts": cfg.get("ts"),
+        "tok": cfg.get("tok"),
+        "cf_token": "",
+    }
+    try:
+        r = session.post(
+            cfg["_endpoint"] + "?action=go", json=payload,
+            headers=_media_headers(pentagon_url,
+                                   {"Content-Type": "application/json"}),
+            timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)))
+        data = r.json()
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    if not data.get("ok"):
+        code = str(data.get("code") or "").lower()
+        err = str(data.get("error") or "").lower()
+        if code == "token_expired" or "session expired" in err:
+            fresh = _fresh_token(session, cfg, pentagon_url, deadline)
+            if fresh:
+                cfg["ts"], cfg["tok"] = fresh
+                return _request_server_url(session, cfg, pentagon_url,
+                                           srv, deadline)
+        return ""
+    url = data.get("url")
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return ""
+    return url
+
+
+def _is_media_ctype(ctype):
+    ctype = (ctype or "").lower()
+    if not ctype:
+        return True
+    if "text/html" in ctype or "application/xhtml" in ctype:
+        return False
+    if "zip" in ctype or "rar" in ctype:
+        return False
+    return ("video/" in ctype or "octet-stream" in ctype
+            or "matroska" in ctype or "mp4" in ctype)
+
+
+def _probe(session, url, deadline):
+    """True when the URL answers a real media byte range (not HTML/error)."""
+    remaining = deadline - time.time()
+    if remaining <= 0.3:
+        return False
+    resp = None
+    try:
+        resp = session.get(
+            url,
+            headers={"User-Agent": UA, "Accept": "*/*",
+                     "Referer": "https://animetoonhindi.com/",
+                     "Range": "bytes=0-1023"},
+            timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)),
+            allow_redirects=True, stream=True)
+        ctype = resp.headers.get("Content-Type") or ""
+        if resp.status_code not in (200, 206):
+            return False
+        if not _is_media_ctype(ctype):
+            return False
+        return True
+    except Exception:
+        return False
+    finally:
+        _close_response(resp)
+
+
+def _resolve_job(pentagon_url, deadline):
+    if not is_pentagon_url(pentagon_url):
+        return "", ""
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept": "*/*"})
+    try:
+        cfg = _page_config(session, pentagon_url, deadline)
+        if not cfg:
+            return "", ""
+        filename = re.sub(r"\s+", " ",
+                          str(cfg.get("title") or "")).strip()
+        if filename.lower().endswith((".zip", ".rar")):
+            return "", ""
+        # Magnum -> PixelDrain -> Pentagon -> Phantom. Only these four.
+        for srv in SERVERS:
+            if time.time() >= deadline - 0.3:
+                break
+            url = _request_server_url(session, cfg, pentagon_url, srv,
+                                      deadline)
+            if not url:
+                continue
+            if _probe(session, url, deadline):
+                return url, filename
+        return "", ""
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def resolve(pentagon_url, refresh=False, deadline=None):
+    """(direct_url, filename) from the first working supported server."""
+    pentagon_url = normalize_pentagon_url(pentagon_url)
+    if not is_pentagon_url(pentagon_url):
+        return "", ""
+    now = time.time()
+    if deadline is None:
+        deadline = now + RESOLVE_BUDGET
+    owner = True
+    ev = None
+    if not refresh:
+        while True:
+            now = time.time()
+            with _lock:
+                hit = _cache.get(pentagon_url)
+                if hit and hit[0] > now:
+                    return hit[1], hit[2]
+                neg = _neg_cache.get(pentagon_url)
+                if neg and neg > now:
+                    return "", ""
+                ev = _inflight.get(pentagon_url)
+                if ev is None:
+                    ev = threading.Event()
+                    _inflight[pentagon_url] = ev
+                    owner = True
+                    break
+                owner = False
+            remaining = deadline - time.time()
+            if remaining <= 0.05:
+                return "", ""
+            ev.wait(min(10.0, remaining))
+            if time.time() >= deadline:
+                return "", ""
+    try:
+        url, filename = _resolve_job(pentagon_url, deadline)
+    except Exception:
+        url, filename = "", ""
+    now = time.time()
+    with _lock:
+        if url:
+            _cache[pentagon_url] = (now + CACHE_TTL, url, filename)
+            _neg_cache.pop(pentagon_url, None)
+            if len(_cache) > 1000:
+                for k in [k for k, v in _cache.items() if v[0] <= now]:
+                    _cache.pop(k, None)
+        else:
+            _neg_cache[pentagon_url] = now + NEG_TTL
+            if len(_neg_cache) > 2000:
+                for k, t in list(_neg_cache.items()):
+                    if t <= now:
+                        _neg_cache.pop(k, None)
+    if owner and ev is not None:
+        with _lock:
+            _inflight.pop(pentagon_url, None)
+        ev.set()
+    return url, filename
+
+
+def clear_cache():
+    with _lock:
+        _cache.clear()
+        _neg_cache.clear()
+
+
+# ----------------------------------------------------------------- playback --
+def _content_type(upstream_type, filename):
+    ctype = (upstream_type or "").strip()
+    if ctype and "octet-stream" not in ctype.lower():
+        return ctype
+    ext = ""
+    if filename and "." in filename:
+        ext = "." + filename.rsplit(".", 1)[-1].lower()
+    return VIDEO_TYPES.get(ext) or ctype or "application/octet-stream"
+
+
+def _stream_get(url, headers):
+    session = _checkout_session()
+    try:
+        resp = session.get(url, headers=headers, stream=True,
+                           timeout=(5, 25), allow_redirects=True)
+        resp._pg_session = session
+        return resp
+    except Exception:
+        _checkin_session(session)
+        raise
+
+
+def _send_upstream(handler, upstream, filename):
+    handler.send_response(upstream.status_code)
+    handler.send_header("Content-Type",
+                        _content_type(upstream.headers.get("Content-Type"),
+                                      filename))
+    for name in ("Content-Length", "Content-Range"):
+        value = upstream.headers.get(name)
+        if value:
+            handler.send_header(name, value)
+    handler.send_header("Accept-Ranges",
+                        upstream.headers.get("Accept-Ranges") or "bytes")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Headers", "*")
+    handler.send_header(
+        "Access-Control-Expose-Headers",
+        "Content-Range, Content-Length, Accept-Ranges")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.send_header("X-Accel-Expires", "0")
+    handler.end_headers()
+    if getattr(handler, "_is_head", False):
+        return
+    try:
+        for chunk in upstream.iter_content(_CHUNK):
+            if chunk:
+                handler.wfile.write(chunk)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def serve(handler, pentagon_url, deadline=None):
+    """Proxy the Pentagon direct file for one /go/pg or /pg request.
+
+    Returns True when a response was sent, False when every supported server
+    failed so the caller can answer 502.
+    """
+    pentagon_url = normalize_pentagon_url(pentagon_url)
+    if not is_pentagon_url(pentagon_url):
+        handler._send({"error": "bad token"}, 400)
+        return True
+    if deadline is None:
+        deadline = time.time() + SERVE_BUDGET
+    rng = (handler.headers.get("Range") or "").strip()
+    for attempt in (0, 1):
+        if time.time() >= deadline - 0.2:
+            break
+        url, filename = resolve(pentagon_url, refresh=attempt > 0,
+                                deadline=deadline)
+        if not url:
+            continue
+        headers = {
+            "User-Agent": UA,
+            "Accept": "*/*",
+            "Referer": "https://animetoonhindi.com/",
+        }
+        if rng:
+            headers["Range"] = rng
+        upstream = None
+        try:
+            upstream = _stream_get(url, headers)
+            ctype = upstream.headers.get("Content-Type") or ""
+            if (upstream.status_code not in (200, 206)
+                    or not _is_media_ctype(ctype)):
+                _close_response(upstream)
+                upstream = None
+                with _lock:
+                    _cache.pop(pentagon_url, None)
+                continue
+            _send_upstream(handler, upstream, filename or "stream.mkv")
+            _close_response(upstream)
+            return True
+        except (BrokenPipeError, ConnectionResetError):
+            _close_response(upstream)
+            return True
+        except Exception:
+            _close_response(upstream)
+            with _lock:
+                _cache.pop(pentagon_url, None)
+            continue
+    print(f"[pg] no source {pentagon_url[-24:]}", flush=True)
+    return False

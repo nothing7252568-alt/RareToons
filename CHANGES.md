@@ -1,3 +1,14 @@
+## Unreleased — add Pentagon streams (4 download servers)
+
+- Hub pages now index `animetoonhindi.com/pentagon/?url=...` links as a new
+  `pg` (Pentagon) provider; ZIP/batch “ZIP – PENTA” links are skipped.
+- Pentagon links resolve through only four servers in this order: Magnum
+  (`gofile`), PixelDrain, Pentagon, Phantom (`buzzheavier`). Telegram and
+  VikingFile are never used. A dead/HTML server is skipped and the next one is
+  tried.
+- Added `/go/pg/<token>.mkv`: it probes and 302s to the working direct file,
+  with the addon proxy as fallback. Parser version is now 10.
+
 ## Unreleased — fix wrong Rurouni Kenshin S1 mapping
 
 - The old `/hindi/rurouni-kenshin-season-1...` alias now redirects to the

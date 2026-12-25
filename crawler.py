@@ -29,7 +29,7 @@ from site_config import (
     CANONICAL_SITE_HOST,
     canonical_site_url,
 )
-from parse_hubs import is_store_url, is_streaming_url
+from parse_hubs import is_pentagon_url, is_store_url, is_streaming_url
 
 ROOT = Path(__file__).parent
 HUB_JSONL = ROOT / "hub_pages.jsonl"
@@ -232,7 +232,12 @@ def parse_hub_page(url, html):
             elif is_streaming_url(h):
                 if WATCHNOW_LABEL_RE.search(t):
                     continue   # WatchNow links are never indexed
-                if re.search(r"hub\s*cloud|hubcloud", t, re.I):
+                if re.search(r"\bzip\b|zipcloud|\bbatch\b", t, re.I):
+                    continue   # ZIP/batch packs are not streams
+                if (is_pentagon_url(h)
+                        or re.search(r"\bpentagon\b|\bpenta\b", t, re.I)):
+                    streams.append({"label": "Pentagon", "url": h})
+                elif re.search(r"hub\s*cloud|hubcloud", t, re.I):
                     streams.append({"label": "HubCloud", "url": h})
                 else:
                     # A zipper URL is WatchMultiQuality even when its label

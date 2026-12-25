@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RareToons Stremio addon with Cinemeta + optional TMDB support (v2.34.8)
+RareToons Stremio addon with Cinemeta + optional TMDB support (v2.35.0)
 ================================================
 Indexes streams from rareanimes.foo (+ store.animetoonhindi.com).
 
@@ -112,6 +112,7 @@ LOGO_FILE = ROOT / "assets" / "logo.png"
 import hc_stream  # noqa: E402
 import mega_stream  # noqa: E402
 import mq_stream  # noqa: E402
+import pentagon_stream  # noqa: E402
 from hub_dedupe import prune_superseded_rows  # noqa: E402
 from live_links import LiveLinks  # noqa: E402
 from site_config import SITE_ROOT, is_rare_site_host  # noqa: E402
@@ -1017,7 +1018,7 @@ def _merge_rows(rows):
              (r.get("dub") or "").strip().lower())
         if k in seen:
             t = seen[k]
-            for f in ("mq", "hc", "dlb", "mg", "mf", "hub_url", "store"):
+            for f in ("mq", "hc", "dlb", "mg", "mf", "pg", "hub_url", "store"):
                 if not t.get(f) and r.get(f):
                     t[f] = r[f]
             if not t.get("ep_title") and r.get("ep_title"):
@@ -1082,6 +1083,7 @@ def load_index():
                 "dlb": r.get("dlb"),
                 "mg": r.get("mg"),
                 "mf": r.get("mf"),
+                "pg": r.get("pg"),
                 "hub_url": r.get("hub_url"),
             }
             try:
@@ -1089,7 +1091,7 @@ def load_index():
             except (TypeError, ValueError):
                 season_number = None
             row["season"] = season_number
-            if not any(row.get(f) for f in ("mq", "hc", "dlb", "mg", "mf")):
+            if not any(row.get(f) for f in ("mq", "hc", "dlb", "mg", "mf", "pg")):
                 continue   # no indexed stream prov - nothing to list
             if "movie" in r["show"].lower() and (season_number in (None, 1)) \
                     and r.get("episode") in (None, 1):
@@ -3046,6 +3048,29 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                     binge_base, "mg", f"{prefix}.mkv", series_card),
             })
 
+    # Pentagon direct stream: Magnum -> PixelDrain -> Pentagon -> Phantom.
+    pg_link = _live_alias((row.get("pg") or "").strip())
+    if (pg_link and public_base
+            and pentagon_stream.is_pentagon_url(pg_link)):
+        url = f"{public_base}/go/pg/{pentagon_stream.encode_token(pg_link)}.mkv"
+        if url not in seen:
+            seen.add(url)
+            studio = (dub or row.get("studio") or row.get("provider")
+                      or _ADDON_DISPLAY)
+            name = _simple_server_name(lang, "Pentagon", studio=studio)
+            _, pdesc = _fmt_card(
+                "AUTO", (_ep_title or prefix) + " · Pentagon", prefix, lang,
+                name, studio=studio)
+            out.append({
+                "name": name,
+                "title": (f"{title} — Pentagon direct stream "
+                          "(Magnum, PixelDrain, Pentagon, Phantom fallback)"),
+                "description": pdesc,
+                "url": url,
+                "behaviorHints": _direct_stream_hints(
+                    binge_base, "pg", f"{prefix}.mkv", series_card),
+            })
+
     return out
 
 
@@ -3297,7 +3322,8 @@ def _stream_rank(entry):
     is_dlb = "[dlbeta]" in name
     is_mf = "[mediafire]" in name
     is_mg = "[mega]" in name
-    is_direct = is_hc or is_dlb or is_mf or is_mg
+    is_pg = "[pentagon]" in name
+    is_direct = is_hc or is_dlb or is_mf or is_mg or is_pg
 
     description = str(entry.get("description") or "")
     studio_match = re.search(
@@ -3335,6 +3361,8 @@ def _stream_rank(entry):
         provider_rank = 3
     elif is_mg:
         provider_rank = 4
+    elif is_pg:
+        provider_rank = 5
     else:
         provider_rank = 9
     preferred_group = 0 if preferred_rank is not None else 1
@@ -3902,7 +3930,7 @@ def gather_episodes(query_name, season, episode):
         if ep_key in merged:
             t = merged[ep_key]
             # Keep every provider URL from whichever row has it
-            for f in ("mq", "hc", "dlb", "mg", "mf"):
+            for f in ("mq", "hc", "dlb", "mg", "mf", "pg"):
                 if not t.get(f) and r.get(f):
                     t[f] = r[f]
             if not t.get("ep_title") and r.get("ep_title"):
@@ -3939,7 +3967,7 @@ def gather_movies(query_name):
                 ep_key = (r.get("episode"), lang, (r.get("dub") or "").strip().lower())
                 if ep_key in merged:
                     t = merged[ep_key]
-                    for f in ("mq", "hc", "dlb", "mg", "mf"):
+                    for f in ("mq", "hc", "dlb", "mg", "mf", "pg"):
                         if not t.get(f) and r.get(f):
                             t[f] = r[f]
                     if not t.get("ep_title") and r.get("ep_title"):
@@ -4892,7 +4920,7 @@ def _diagnose_upstream():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RareToonsAddon/2.34.8"
+    server_version = "RareToonsAddon/2.35.0"
     protocol_version = "HTTP/1.1"
 
     def end_headers(self):
@@ -5370,6 +5398,30 @@ class Handler(BaseHTTPRequestHandler):
         _tl.tmdb_key = effective_key
         try:
             path = path.rstrip("/") or "/"
+
+            # ---- Pentagon direct route (/go/pg): try Magnum -> PixelDrain
+            # -> Pentagon -> Phantom, redirect to the working file, proxy as
+            # fallback ------------------------------------------------------
+            m = re.match(
+                rf"^/go/pg/({pentagon_stream._B64_RE})"
+                rf"(?:\.[A-Za-z0-9]{{1,5}})?$", path)
+            if m:
+                pg_url = pentagon_stream.decode_token(m.group(1))
+                if not pg_url:
+                    self._send({"error": "bad token"}, 400)
+                    return
+                deadline = time.time() + max(5.0, GO_TOTAL_BUDGET)
+                direct_url, _ = pentagon_stream.resolve(
+                    pg_url, deadline=deadline)
+                if direct_url:
+                    _redirect_direct(self, direct_url)
+                    return
+                if (time.time() < deadline - 1.0
+                        and pentagon_stream.serve(self, pg_url,
+                                                  deadline=deadline)):
+                    return
+                self._send({"error": "Pentagon stream unavailable"}, 502)
+                return
 
             # ---- Stable direct play route (/go): fresh signed CDN URL +
             # 302 redirect, proxy stream fallback when resolution fails -----
@@ -5950,6 +6002,7 @@ def _expire_runtime_caches():
             _hls_playlist_cache.clear()
         hc_stream.clear_cache()
         mega_stream.clear_cache()
+        pentagon_stream.clear_cache()
         _LIVE.expire_all()
         with _tmdb_lock:
             for key in [k for k in _tmdb_cache
@@ -6206,7 +6259,7 @@ def _link_heal_loop():
 # request host, then RENDER_EXTERNAL_URL or a host learned from earlier traffic.
 # The ping is a plain `requests.get` on its own: it never touches the resolver
 # session pool, the TMDB cache or any stream state.
-ADDON_VERSION = "2.34.9"
+ADDON_VERSION = "2.35.0"
 _START_TS = time.time()
 KEEPALIVE = _env_flag("KEEPALIVE", True)
 # Must stay well under the host's idle limit (15 min on Render free).

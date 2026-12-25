@@ -30,7 +30,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse, unquote, parse_qs
 
 import requests
 from bs4 import BeautifulSoup
@@ -40,7 +40,7 @@ OUT = ROOT / "episodes_index.jsonl"
 HUB_INDEX = ROOT / "episodes_index.jsonl"
 HUB_CRAWL = ROOT / "hub_pages.jsonl"
 DONE = ROOT / "parse_done.json"
-PARSER_VERSION = 9
+PARSER_VERSION = 10
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -124,6 +124,10 @@ def _stream_kind(label, href):
     tl = (label or "").lower()
     if re.search(r"watch\s*now|watchnow", tl):
         return "dl"
+    if re.search(r"\bzip\b|zipcloud|\bbatch\b|stream\s*beta|streambeta", tl):
+        return "dl"
+    if is_pentagon_url(href):
+        return "pg"
     kind = classify_label(label)
     if kind in PROVIDER_FIELDS:
         return kind
@@ -153,7 +157,7 @@ def detect_language_section(text):
     return value.title()
 
 
-PROVIDER_FIELDS = ("mq", "hc", "dlb", "mg", "mf")
+PROVIDER_FIELDS = ("mq", "hc", "dlb", "mg", "mf", "pg")
 
 
 def classify_label(t):
@@ -172,23 +176,44 @@ def classify_label(t):
         return "mf"
     if re.search(r"stream\s*beta|streambeta", tl):
         return "sb"
+    if re.search(r"\bpentagon\b|\bpenta\b", tl):
+        return "pg"
     return "dl"
 
 
+def is_pentagon_url(u):
+    """True only for current-provider /pentagon/?url=<code> pages."""
+    try:
+        parsed = urlparse(u or "")
+        host = (parsed.hostname or "").lower().rstrip(".")
+        path = (parsed.path or "").rstrip("/").lower()
+        code = (parse_qs(parsed.query).get("url") or [""])[0].strip()
+        return (parsed.scheme.lower() == "https"
+                and host in {"animetoonhindi.com", "www.animetoonhindi.com"}
+                and path == "/pentagon"
+                and not parsed.username and not parsed.password
+                and parsed.port in (None, 443)
+                and bool(code))
+    except ValueError:
+        return False
+
+
 def is_streaming_url(u):
-    """True only for current Animetoonshindi zipper links.
+    """True only for current Animetoonshindi zipper / pentagon links.
     Legacy cached rows are handled by playback validation, not new ingestion."""
     try:
         parsed = urlparse(u or "")
         host = (parsed.hostname or "").lower().rstrip(".")
         path = (parsed.path or "").rstrip("/").lower()
         valid_endpoint = (parsed.scheme.lower() == "https"
-                          and path == "/zipper"
+                          and path in ("/zipper", "/pentagon")
                           and not parsed.username and not parsed.password
                           and parsed.port in (None, 443))
     except ValueError:
         return False
     if not valid_endpoint:
+        return False
+    if path == "/pentagon" and not is_pentagon_url(u):
         return False
     if any(x in host for x in ("zipcloud", "mega.nz", "mediafire",
                                "filepress", "gofile", "1fichier")):
@@ -242,6 +267,7 @@ def store_kinds(text):
         (r"dl\s*beta|dlbeta|watch\s*beta|watchbeta", "dlb"),
         (r"\bmega\b|mega\.nz", "mg"),
         (r"media\s*fire|mediafire", "mf"),
+        (r"\bpentagon\b|\bpenta\b", "pg"),
     ):
         if re.search(pattern, tl):
             found.append(kind)
@@ -454,7 +480,7 @@ def parse_store_html(html, store_url, show, season_hint, kind=None,
             row = {"show": show, "hub_url": hub_url or store_url,
                    "season": season, "episode": episode, "ep_title": "",
                    "lang": lang, "dub": "", "mq": None, "hc": None,
-                   "dlb": None, "mg": None, "mf": None}
+                   "dlb": None, "mg": None, "mf": None, "pg": None}
             rows[key] = row
         if not row.get(target_kind):
             row[target_kind] = href
@@ -564,7 +590,7 @@ def parse_html(html, hub, title, season_hint, fetch=None, probe=None):
         else:
             lang = re.sub(r"^\s*(?:Episode|Ep)\.?\s*\d+\b.*$", "", lang, flags=re.I)
             lang = lang.split("\u2013")[0].split("-")[0].strip() or "Default"
-        if re.match(r"(?i)^\s*(?:watch|stream|dl|mega|hubcloud|media\s*fire)", lang):
+        if re.match(r"(?i)^\s*(?:watch|stream|dl|mega|hubcloud|media\s*fire|pentagon|penta)", lang):
             lang = cur_lang
         bucket = {}
         for kind, h in anchors:
@@ -595,6 +621,7 @@ def parse_html(html, hub, title, season_hint, fetch=None, probe=None):
             "dlb": bucket.get("dlb"),
             "mg": bucket.get("mg"),
             "mf": bucket.get("mf"),
+            "pg": bucket.get("pg"),
         })
     # Hubs that keep their episode links on the site's store ("Linker") pages:
     # Some WordPress layouts put the first language row (commonly Hindi) in a
@@ -603,7 +630,7 @@ def parse_html(html, hub, title, season_hint, fetch=None, probe=None):
     # containers, so recover only direct-anchor language divs here.
     existing = {(r.get("episode"), (r.get("lang") or "").lower(),
                  r.get("mq"), r.get("hc"), r.get("dlb"), r.get("mg"),
-                 r.get("mf")) for r in out}
+                 r.get("mf"), r.get("pg")) for r in out}
     for block in content.find_all("div"):
         anchors = [(_stream_kind(a.get_text(" ", strip=True), a["href"]), a["href"])
                    for a in block.find_all("a", href=True, recursive=False)]
@@ -637,9 +664,10 @@ def parse_html(html, hub, title, season_hint, fetch=None, probe=None):
                "episode": ep, "ep_title": ep_title, "lang": lang,
                "dub": cur_dub, "mq": bucket.get("mq"),
                "hc": bucket.get("hc"), "dlb": bucket.get("dlb"),
-               "mg": bucket.get("mg"), "mf": bucket.get("mf")}
+               "mg": bucket.get("mg"), "mf": bucket.get("mf"),
+               "pg": bucket.get("pg")}
         key = (ep, lang.lower(), row["mq"], row["hc"], row["dlb"],
-               row["mg"], row["mf"])
+               row["mg"], row["mf"], row["pg"])
         if key not in existing:
             out.append(row)
             existing.add(key)
