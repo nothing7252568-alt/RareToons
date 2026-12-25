@@ -244,7 +244,7 @@ LIST_BUDGET = _env_float("LIST_BUDGET", 2.0)
 GO_BUDGET = _env_float("GO_BUDGET", 5.0)
 GO_FALLBACK_BUDGET = _env_float("GO_FALLBACK_BUDGET", 12.0)
 GO_TOTAL_BUDGET = _env_float("GO_TOTAL_BUDGET", 12.0)
-DIRECT_URL_MAX_AGE = _env_float("DIRECT_URL_MAX_AGE", 120.0)
+DIRECT_URL_MAX_AGE = _env_float("DIRECT_URL_MAX_AGE", 30.0)
 # PREFETCH_ENABLED controls background MultiQuality HLS warming.
 PREFETCH_ENABLED = _env_flag("PREFETCH_ENABLED", True)
 # In-app MultiQuality HLS chain. Nuvio TV/Mobile need a real in-app HLS URL;
