@@ -6007,7 +6007,7 @@ def _index_refresh_status():
 # episodes_index.jsonl, and runtime caches are invalidated so listings and
 # playback use the new links immediately.
 LINK_HEAL_ENABLED = _env_flag("LINK_HEAL_ENABLED", True)
-LINK_HEAL_INTERVAL = max(_env_int("LINK_HEAL_INTERVAL", 30 * 60), 60)
+LINK_HEAL_INTERVAL = max(_env_int("LINK_HEAL_INTERVAL", 10 * 60), 60)
 LINK_HEAL_WORKERS = max(_env_int("LINK_HEAL_WORKERS", 6), 1)
 LINK_HEAL_START_DELAY = max(_env_int("LINK_HEAL_START_DELAY", 60), 0)
 _INDEX_RUN_LOCK = threading.Lock()
