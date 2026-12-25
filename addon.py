@@ -2951,6 +2951,12 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     _ep_title = elected_title or row.get("ep_title")
     dub = elected_dub or (row.get("dub") or "").strip()
     title = f"{prefix} • {_ep_title}" if _ep_title else prefix
+    # Multi/Dual Audio releases are large untouched files. Their hosts stall
+    # or reset direct CDN connections after a few seconds, so proxy these
+    # through the addon (warm prefix + resume on upstream disconnect).
+    multi_audio = bool(re.search(
+        r"\b(?:multi|dual)\s*audio\b",
+        f"{lang} {_ep_title or ''} {row.get('ep_title') or ''}", re.I))
 
     def _emit_mq_hls(zipper, lang):
         """In-app adaptive HLS for the site's MultiQuality player.
@@ -3016,7 +3022,11 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     # HubCloud direct file (same naming/ordering style as MultiQuality).
     if hc_zipper and mq_stream.is_zipper_url(hc_zipper):
         hc_stream.prefetch(hc_zipper)
-        url = _go_stream_url(public_base, "hc", hc_zipper)
+        if multi_audio and public_base:
+            url = (f"{public_base}/hc/"
+                   f"{hc_stream.encode_token(hc_zipper)}.mkv")
+        else:
+            url = _go_stream_url(public_base, "hc", hc_zipper)
         if url and url not in seen:
             seen.add(url)
             studio = dub or row.get("studio") or row.get("provider") or _ADDON_DISPLAY
@@ -3029,8 +3039,11 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                 "title": f"{title} — HubCloud direct stream",
                 "description": hdesc,
                 "url": url,
-                "behaviorHints": _direct_stream_hints(
-                    binge_base, "hc", f"{prefix}.mkv", series_card),
+                "behaviorHints": (
+                    _proxy_stream_hints(
+                        binge_base, "hc", f"{prefix}.mkv", series_card)
+                    if multi_audio else _direct_stream_hints(
+                        binge_base, "hc", f"{prefix}.mkv", series_card)),
             })
 
     # DLBeta and MediaFire use the same stable /go/ direct stream format.
@@ -3040,7 +3053,11 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
         if not (zip_ and mq_stream.is_zipper_url(zip_)):
             continue
         hc_stream.prefetch(zip_)
-        url = _go_stream_url(public_base, route, zip_)
+        if multi_audio and public_base:
+            url = (f"{public_base}/{route}/"
+                   f"{hc_stream.encode_token(zip_)}.mkv")
+        else:
+            url = _go_stream_url(public_base, route, zip_)
         if not url or url in seen:
             continue
         seen.add(url)
@@ -3054,8 +3071,11 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
             "title": f"{title} — {label} direct stream",
             "description": ddesc,
             "url": url,
-            "behaviorHints": _direct_stream_hints(
-                binge_base, route, f"{prefix}.mkv", series_card),
+            "behaviorHints": (
+                _proxy_stream_hints(
+                    binge_base, route, f"{prefix}.mkv", series_card)
+                if multi_audio else _direct_stream_hints(
+                    binge_base, route, f"{prefix}.mkv", series_card)),
         })
 
     # Mega files are encrypted; /mg decrypts them on the fly.
@@ -3084,7 +3104,9 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     pg_link = _live_alias((row.get("pg") or "").strip())
     if (pg_link and public_base
             and pentagon_stream.is_pentagon_url(pg_link)):
-        url = f"{public_base}/go/pg/{pentagon_stream.encode_token(pg_link)}.mkv"
+        pg_tok = pentagon_stream.encode_token(pg_link)
+        route = "pg" if multi_audio else "go/pg"
+        url = f"{public_base}/{route}/{pg_tok}.mkv"
         if url not in seen:
             seen.add(url)
             studio = (dub or row.get("studio") or row.get("provider")
@@ -3099,8 +3121,11 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                           "(PixelDrain, Pentagon, Magnum, Phantom fallback)"),
                 "description": pdesc,
                 "url": url,
-                "behaviorHints": _direct_stream_hints(
-                    binge_base, "pg", f"{prefix}.mkv", series_card),
+                "behaviorHints": (
+                    _proxy_stream_hints(
+                        binge_base, "pg", f"{prefix}.mkv", series_card)
+                    if multi_audio else _direct_stream_hints(
+                        binge_base, "pg", f"{prefix}.mkv", series_card)),
             })
 
     return out
@@ -5472,6 +5497,24 @@ class Handler(BaseHTTPRequestHandler):
                 label = {"hc": "HubCloud", "dlb": "DLBeta",
                          "mf": "MediaFire"}[route]
                 self._send({"error": f"{label} stream unavailable"}, 502)
+                return
+
+            # ---- Pentagon direct-file proxy (used for Multi Audio) --------
+            m = re.match(rf"^/pg/({pentagon_stream._B64_RE})"
+                         rf"(?:\.[A-Za-z0-9]{{1,5}})?$", path)
+            if m:
+                pg_url = pentagon_stream.decode_token(m.group(1))
+                if not pg_url:
+                    self._send({"error": "bad token"}, 400)
+                    return
+                pg_url = _live_alias(pg_url)
+                if not pentagon_stream.serve(self, pg_url):
+                    fresh = _heal_zipper_bounded(pg_url, 4.0)
+                    if (fresh and fresh != pg_url
+                            and pentagon_stream.is_pentagon_url(fresh)
+                            and pentagon_stream.serve(self, fresh)):
+                        return
+                    self._send({"error": "Pentagon stream unavailable"}, 502)
                 return
 
             # ---- HubCloud / DLBeta / MediaFire direct-file proxy ---------

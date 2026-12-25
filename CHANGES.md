@@ -1,3 +1,11 @@
+## Unreleased — fix Multi Audio playback stalls
+
+- Multi Audio / Dual Audio cards now use the addon proxy routes (`/hc/`,
+  `/dlb/`, `/mf/`, new `/pg/`) instead of redirecting the player straight to
+  slow CDN hosts. HubCloud keeps its warmed prefix, so playback starts faster.
+- Addon proxy streams reconnect at the next byte when an upstream host stalls
+  or drops the connection, instead of ending playback after a few seconds.
+
 ## Unreleased — add Pentagon streams (4 download servers)
 
 - Hub pages now index `animetoonhindi.com/pentagon/?url=...` links as a new

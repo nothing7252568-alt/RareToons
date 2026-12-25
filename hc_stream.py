@@ -801,7 +801,11 @@ def _content_type(upstream_type, filename):
     return VIDEO_TYPES.get(ext) or ctype or "application/octet-stream"
 
 
-def _send_upstream(handler, upstream, filename):
+_CONTENT_RANGE_RE = re.compile(
+    r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
+
+
+def _send_upstream(handler, upstream, filename, url=""):
     handler.send_response(upstream.status_code)
     handler.send_header("Content-Type",
                         _content_type(upstream.headers.get("Content-Type"),
@@ -823,19 +827,75 @@ def _send_upstream(handler, upstream, filename):
     handler.end_headers()
     if getattr(handler, "_is_head", False):
         return
-    try:
-        first = True
-        for chunk in upstream.iter_content(_HC_CHUNK):
-            if chunk:
+    crange = upstream.headers.get("Content-Range") or ""
+    m = _CONTENT_RANGE_RE.match(crange)
+    if m:
+        pos = int(m.group(1))
+        end = int(m.group(2))
+    else:
+        pos = 0
+        cl = upstream.headers.get("Content-Length") or ""
+        end = int(cl) - 1 if cl.isdigit() else -1
+    resp = upstream
+    first = True
+    for attempt in range(4):
+        failed = False
+        try:
+            for chunk in resp.iter_content(_HC_CHUNK):
+                if not chunk:
+                    continue
+                if end >= 0 and pos + len(chunk) > end + 1:
+                    chunk = chunk[:end + 1 - pos]
+                if not chunk:
+                    break
                 handler.wfile.write(chunk)
+                pos += len(chunk)
                 if first:
                     try:
                         handler.wfile.flush()
                     except Exception:
                         pass
                     first = False
-    except (BrokenPipeError, ConnectionResetError):
-        pass
+                if end >= 0 and pos > end:
+                    break
+        except (BrokenPipeError, ConnectionResetError):
+            if resp is not upstream:
+                _close_hc_response(resp)
+            return
+        except Exception:
+            failed = True
+        if end >= 0 and pos > end:
+            if resp is not upstream:
+                _close_hc_response(resp)
+            return
+        if not url or attempt >= 3:
+            if resp is not upstream:
+                _close_hc_response(resp)
+            return
+        # Upstream stalled or closed early (for example Pixeldrain reset a
+        # slow connection). Reconnect at the next byte and keep the same
+        # response open instead of ending playback after a few seconds.
+        rng = f"bytes={pos}-{end}" if end >= 0 else f"bytes={pos}-"
+        nxt = None
+        try:
+            nxt = _hc_stream_get(url, _stream_headers(url, rng))
+            ncr = nxt.headers.get("Content-Range") or ""
+            nm = _CONTENT_RANGE_RE.match(ncr)
+            if nxt.status_code != 206 or not nm or int(nm.group(1)) != pos:
+                _close_hc_response(nxt)
+                if resp is not upstream:
+                    _close_hc_response(resp)
+                return
+        except Exception:
+            if nxt is not None:
+                _close_hc_response(nxt)
+            time.sleep(0.3 * (attempt + 1))
+            continue
+        if failed:
+            print(f"[hc] stream resumed at {pos}", flush=True)
+        if resp is not upstream:
+            _close_hc_response(resp)
+        resp = nxt
 
 
 def _pump_continuation(handler, url, next_offset, end):
@@ -988,7 +1048,7 @@ def serve(handler, zipper, deadline=None):
                     upstream = None
                     continue
                 try:
-                    _send_upstream(handler, upstream, filename)
+                    _send_upstream(handler, upstream, filename, url=url)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 except Exception as exc:

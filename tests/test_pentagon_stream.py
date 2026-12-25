@@ -355,6 +355,90 @@ class PentagonStreamTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0]["pg"], fresh)
 
+    def test_multi_audio_cards_use_addon_proxy_routes(self):
+        row = {
+            "show": "Test Show", "show_key": "test show", "season": 1,
+            "episode": 2, "ep_title": "Untouched CR (Multi Audio)",
+            "lang": "Multi Audio", "dub": "",
+            "mq": None,
+            "hc": "https://animetoonhindi.com/zipper/?url=multi-hc",
+            "dlb": "https://animetoonhindi.com/zipper/?url=multi-dlb",
+            "mg": None, "mf": None, "pg": PENTA_URL,
+        }
+        with patch.object(addon.hc_stream, "prefetch"), \
+             patch.object(addon.hc_stream, "start_direct"):
+            streams = addon.resolve_one(
+                row, "https://addon.example", time.time() + 10)
+        hc = next(s for s in streams if "[HubCloud]" in s["name"])
+        dlb = next(s for s in streams if "[DLBeta]" in s["name"])
+        pg = next(s for s in streams if "[Pentagon]" in s["name"])
+        self.assertTrue(hc["url"].startswith("https://addon.example/hc/"))
+        self.assertTrue(dlb["url"].startswith("https://addon.example/dlb/"))
+        self.assertTrue(pg["url"].startswith("https://addon.example/pg/"))
+        self.assertNotIn("/go/", pg["url"])
+        self.assertFalse(pg["behaviorHints"]["notWebReady"])
+
+    def test_serve_resumes_after_upstream_drops(self):
+        import io
+
+        class Handler:
+            def __init__(self):
+                self.headers = {"Range": "bytes=0-9"}
+                self.status = None
+                self.sent = {}
+                self.wfile = io.BytesIO()
+                self._is_head = False
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, name, value):
+                self.sent[name] = value
+
+            def end_headers(self):
+                pass
+
+        class DropResp:
+            status_code = 206
+            headers = {"Content-Type": "video/mp4",
+                       "Content-Range": "bytes 0-9/100",
+                       "Content-Length": "10"}
+
+            def iter_content(self, size):
+                yield b"01234"
+                raise ConnectionError("upstream reset")
+
+            def close(self):
+                pass
+
+        class NextResp:
+            status_code = 206
+            headers = {"Content-Type": "video/mp4",
+                       "Content-Range": "bytes 5-9/100",
+                       "Content-Length": "5"}
+
+            def iter_content(self, size):
+                yield b"56789"
+
+            def close(self):
+                pass
+
+        calls = []
+
+        def fake_get(url, headers):
+            calls.append(headers.get("Range"))
+            return DropResp() if len(calls) == 1 else NextResp()
+
+        h = Handler()
+        with patch.object(pentagon_stream, "resolve",
+                          return_value=("https://cdn.example/f.mkv",
+                                        "f.mkv")), \
+             patch.object(pentagon_stream, "_stream_get",
+                          side_effect=fake_get):
+            self.assertTrue(pentagon_stream.serve(h, PENTA_URL))
+        self.assertEqual(h.wfile.getvalue(), b"0123456789")
+        self.assertEqual(calls, ["bytes=0-9", "bytes=5-9"])
+
     def test_serve_proxies_range_with_cors(self):
         class Handler:
             def __init__(self):

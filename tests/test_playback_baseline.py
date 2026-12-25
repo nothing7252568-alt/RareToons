@@ -464,6 +464,66 @@ class PlaybackBaselineTests(unittest.TestCase):
                           side_effect=RuntimeError("connection reset")):
             self.assertEqual(hc_stream._resolve_candidates(zipper), ([], ""))
 
+    def test_hc_serve_resumes_after_upstream_drops(self):
+        class FakeHandler:
+            def __init__(self):
+                self.headers = {"Range": "bytes=0-9"}
+                self.status = None
+                self.sent = {}
+                self.wfile = io.BytesIO()
+                self._is_head = False
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, name, value):
+                self.sent[name] = value
+
+            def end_headers(self):
+                pass
+
+        class DropResp:
+            status_code = 206
+            headers = {"Content-Type": "video/mp4",
+                       "Content-Range": "bytes 0-9/100",
+                       "Content-Length": "10"}
+
+            def iter_content(self, size):
+                yield b"01234"
+                raise ConnectionError("upstream reset")
+
+            def close(self):
+                pass
+
+        class NextResp:
+            status_code = 206
+            headers = {"Content-Type": "video/mp4",
+                       "Content-Range": "bytes 5-9/100",
+                       "Content-Length": "5"}
+
+            def iter_content(self, size):
+                yield b"56789"
+
+            def close(self):
+                pass
+
+        calls = []
+
+        def fake_get(url, headers):
+            calls.append(headers.get("Range"))
+            return DropResp() if len(calls) == 1 else NextResp()
+
+        zipper = "https://animetoonhindi.com/zipper/?url=hc-resume-test"
+        h = FakeHandler()
+        with patch.object(hc_stream, "resolve_candidates",
+                          return_value=(["https://cdn.example/f.mkv"],
+                                        "f.mkv")), \
+             patch.object(hc_stream, "_hc_stream_get", side_effect=fake_get), \
+             patch.object(hc_stream, "_serve_prefix", return_value=False):
+            self.assertTrue(hc_stream.serve(h, zipper))
+        self.assertEqual(h.wfile.getvalue(), b"0123456789")
+        self.assertEqual(calls, ["bytes=0-9", "bytes=5-9"])
+
     def test_hc_serve_returns_false_instead_of_crashing_on_resolve_error(self):
         class FakeHandler:
             headers = {}
