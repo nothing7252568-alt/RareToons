@@ -2,10 +2,9 @@
 
 - Hub pages now index `animetoonhindi.com/pentagon/?url=...` links as a new
   `pg` (Pentagon) provider; ZIP/batch “ZIP – PENTA” links are skipped.
-- Pentagon links resolve through only four servers in this order: Magnum
-  (`gofile`), PixelDrain, Pentagon, Phantom (`buzzheavier`). Telegram and
-  VikingFile are never used. A dead/HTML server is skipped and the next one is
-  tried.
+- Pentagon links resolve through only four servers in this order: PixelDrain,
+  Pentagon, Magnum (`gofile`), Phantom (`buzzheavier`). Telegram and VikingFile
+  are never used. A dead/HTML server is skipped and the next one is tried.
 - Added `/go/pg/<token>.mkv`: it probes and 302s to the working direct file,
   with the addon proxy as fallback. Parser version is now 10.
 - Pentagon rate-limit healing: API calls are paced, HTTP 429 / "Too many

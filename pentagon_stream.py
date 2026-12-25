@@ -6,9 +6,9 @@ Hub pages carry ``https://animetoonhindi.com/pentagon/?url=<code>`` links.
 Each Pentagon page lists six download servers. Only four are supported, in
 this fallback order:
 
-    1. Magnum      (page label "Magnum",      API srv="gofile")
-    2. PixelDrain  (page label "PixelDrain",  API srv="pixeldrain")
-    3. Pentagon    (page label "Pentagon",    API srv="pentagon")
+    1. PixelDrain  (page label "PixelDrain",  API srv="pixeldrain")
+    2. Pentagon    (page label "Pentagon",    API srv="pentagon")
+    3. Magnum      (page label "Magnum",      API srv="gofile")
     4. Phantom     (page label "Phantom",     API srv="buzzheavier")
 
 Telegram and VikingFile are never used. A server is accepted only after a
@@ -38,8 +38,8 @@ CACHE_TTL = 300
 NEG_TTL = 15
 _B64_RE = r"[A-Za-z0-9_\-]+"
 
-# Page labels/API server order: Magnum -> PixelDrain -> Pentagon -> Phantom.
-SERVERS = ("gofile", "pixeldrain", "pentagon", "buzzheavier")
+# Page labels/API server order: PixelDrain -> Pentagon -> Magnum -> Phantom.
+SERVERS = ("pixeldrain", "pentagon", "gofile", "buzzheavier")
 SERVER_NAMES = {
     "gofile": "Magnum",
     "pixeldrain": "PixelDrain",
@@ -81,9 +81,14 @@ CACHE_TTL = max(30.0, _env_float("PG_CACHE_TTL", CACHE_TTL))
 # the server as dead.
 MIN_API_INTERVAL = max(0.0, _env_float("PG_MIN_INTERVAL", 1.0))
 RATE_LIMIT_WAIT = max(0.0, _env_float("PG_RATE_LIMIT_WAIT", 3.0))
+# After a server fails (500 or network error), skip it for a short time so
+# later links do not each wait on the same broken server.
+SERVER_COOLDOWN = max(0.0, _env_float("PG_SERVER_COOLDOWN", 60.0))
 _api_lock = threading.Lock()
 _last_api_at = [0.0]
 _rate_limited_until = 0.0
+_server_cooldown_until = {}
+_server_lock = threading.Lock()
 _RATE_LIMITED = object()
 
 
@@ -223,28 +228,42 @@ def _pace_api():
         _last_api_at[0] = time.time()
 
 
+def _server_available(srv):
+    with _server_lock:
+        return time.time() >= _server_cooldown_until.get(srv, 0.0)
+
+
+def _cooldown_server(srv):
+    if SERVER_COOLDOWN <= 0:
+        return
+    with _server_lock:
+        _server_cooldown_until[srv] = time.time() + SERVER_COOLDOWN
+
+
 def _post_api(session, url, payload, headers, deadline):
     """POST to the Pentagon endpoint with rate-limit healing.
 
-    Returns (data, rate_limited). HTTP 429 and the site's JSON
-    "Too many download requests" error are retried after a short cooldown.
+    Returns (data, rate_limited, server_failed). HTTP 429 and the site's
+    JSON "Too many download requests" error are retried after a short
+    cooldown. A 500 or network error is reported as server_failed so the
+    caller can cool that server down and fall through at once.
     """
     global _rate_limited_until
     limited = False
     for attempt in range(4):
         remaining = deadline - time.time()
         if remaining <= 0.3:
-            return None, limited
+            return None, limited, False
         _pace_api()
         remaining = deadline - time.time()
         if remaining <= 0.3:
-            return None, limited
+            return None, limited, False
         try:
             r = session.post(
                 url, json=payload, headers=headers,
                 timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)))
         except Exception:
-            return None, limited
+            return None, limited, True
         status = int(getattr(r, "status_code", 200) or 200)
         data = None
         try:
@@ -259,21 +278,21 @@ def _post_api(session, url, payload, headers, deadline):
             _rate_limited_until = time.time() + wait
             remaining = deadline - time.time()
             if remaining <= 1.0:
-                return None, True
+                return None, True, False
             sleep_for = min(wait, max(0.0, remaining - 1.0))
             if sleep_for > 0:
                 time.sleep(sleep_for)
             continue
         if isinstance(data, dict):
-            return data, limited
+            return data, limited, False
         # A broken/500 server must fall through to the next server at once;
         # retrying it would burn the resolve budget before fallback.
-        return None, limited
-    return None, limited or True
+        return None, limited, status >= 500 or status == 200
+    return None, limited or True, False
 
 
 def _fresh_token(session, cfg, pentagon_url, deadline):
-    data, _ = _post_api(
+    data, _, _ = _post_api(
         session,
         cfg["_endpoint"] + "?action=fresh_token",
         {"id": cfg.get("code")},
@@ -298,10 +317,12 @@ def _request_server_url(session, cfg, pentagon_url, srv, deadline):
         "tok": cfg.get("tok"),
         "cf_token": "",
     }
-    data, limited = _post_api(
+    data, limited, failed = _post_api(
         session, cfg["_endpoint"] + "?action=go", payload,
         _media_headers(pentagon_url, {"Content-Type": "application/json"}),
         deadline)
+    if failed:
+        _cooldown_server(srv)
     if not isinstance(data, dict):
         return _RATE_LIMITED if limited else ""
     if not data.get("ok"):
@@ -417,10 +438,12 @@ def _resolve_job(pentagon_url, deadline):
                           str(cfg.get("title") or "")).strip()
         if filename.lower().endswith((".zip", ".rar")):
             return "", ""
-        # Magnum -> PixelDrain -> Pentagon -> Phantom. Only these four.
+        # PixelDrain -> Pentagon -> Magnum -> Phantom. Only these four.
         for srv in SERVERS:
             if time.time() >= deadline - 0.3:
                 break
+            if not _server_available(srv):
+                continue
             url = _request_server_url(session, cfg, pentagon_url, srv,
                                       deadline)
             if url is _RATE_LIMITED:
@@ -505,6 +528,8 @@ def clear_cache():
     with _lock:
         _cache.clear()
         _neg_cache.clear()
+    with _server_lock:
+        _server_cooldown_until.clear()
 
 
 # ----------------------------------------------------------------- playback --
