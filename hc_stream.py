@@ -33,8 +33,8 @@ import mq_stream
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 RESOLVE_TIMEOUT = 10
-RESOLVE_BUDGET = 12.0
-SERVE_BUDGET = 10.0
+RESOLVE_BUDGET = 10.0
+SERVE_BUDGET = 8.0
 NEG_TTL = 15.0
 CACHE_TTL = 300
 _B64_RE = r"[A-Za-z0-9_\-]+"
@@ -62,7 +62,7 @@ NEG_TTL = max(1.0, _env_float("HC_NEG_TTL", NEG_TTL))
 # Direct files (especially pixeldrain) have ~1.5 s time-to-first-byte. Warm
 # the first bytes while the user is still choosing a stream, then serve the
 # initial Range requests from memory and continue the rest from upstream.
-PREFIX_BYTES = max(0, _env_int("HC_PREFIX_KB", 512)) * 1024
+PREFIX_BYTES = max(0, _env_int("HC_PREFIX_KB", 128)) * 1024
 PREFIX_MAX = max(4, _env_int("HC_PREFIX_MAX", 64))
 HC_STREAM_TIMEOUT = (_env_int("HC_CONNECT_TIMEOUT", 4),
                      _env_int("HC_READ_TIMEOUT", 10))

@@ -33,8 +33,8 @@ import mq_stream
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 RESOLVE_TIMEOUT = 12
-RESOLVE_BUDGET = 12.0
-SERVE_BUDGET = 12.0
+RESOLVE_BUDGET = 10.0
+SERVE_BUDGET = 8.0
 CACHE_TTL = 300
 NEG_TTL = 15
 _B64_RE = r"[A-Za-z0-9_\-]+"
@@ -86,7 +86,7 @@ SERVE_BUDGET = max(4.0, _env_float("PG_SERVE_BUDGET", SERVE_BUDGET))
 CACHE_TTL = max(30.0, _env_float("PG_CACHE_TTL", CACHE_TTL))
 
 # Warm the first bytes so playback opens fast, like HubCloud.
-PREFIX_BYTES = max(0, _env_int("PG_PREFIX_KB", 512)) * 1024
+PREFIX_BYTES = max(0, _env_int("PG_PREFIX_KB", 128)) * 1024
 PREFIX_MAX = max(4, _env_int("PG_PREFIX_MAX", 64))
 _PG_CHUNK = 32 * 1024
 _pg_prefetching = set()
