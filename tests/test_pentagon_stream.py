@@ -154,9 +154,13 @@ class PentagonStreamTests(unittest.TestCase):
         self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], True)
         ranked = addon._stream_rank(streams[0])
         mq_rank = addon._stream_rank({"name": "Hindi – [WatchMultQuality]"})
+        hc_rank = addon._stream_rank({"name": "Hindi – [HubCloud]"})
+        dlb_rank = addon._stream_rank({"name": "Hindi – [DLBeta]"})
         mg_rank = addon._stream_rank({"name": "Hindi – [Mega]"})
         self.assertGreater(ranked, mq_rank)
-        self.assertGreater(ranked, mg_rank)
+        self.assertGreater(ranked, hc_rank)
+        self.assertLess(ranked, dlb_rank)
+        self.assertLess(ranked, mg_rank)
 
     def test_serve_proxies_range_with_cors(self):
         class Handler:

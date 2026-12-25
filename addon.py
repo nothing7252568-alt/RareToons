@@ -3349,19 +3349,19 @@ def _stream_rank(entry):
             studio_key):
         is_named_dub = False
 
-    # Provider priority: mq first (unchanged), then HubCloud, DLBeta,
+    # Provider priority: mq first, then HubCloud, Pentagon, DLBeta,
     # MediaFire, Mega. Unlisted providers stay last.
     if is_mq:
         provider_rank = 0
     elif is_hc:
         provider_rank = 1
-    elif is_dlb:
-        provider_rank = 2
-    elif is_mf:
-        provider_rank = 3
-    elif is_mg:
-        provider_rank = 4
     elif is_pg:
+        provider_rank = 2
+    elif is_dlb:
+        provider_rank = 3
+    elif is_mf:
+        provider_rank = 4
+    elif is_mg:
         provider_rank = 5
     else:
         provider_rank = 9
