@@ -156,8 +156,8 @@ class PentagonStreamTests(unittest.TestCase):
         self.assertEqual(len(streams), 1)
         self.assertIn("[Pentagon]", streams[0]["name"])
         self.assertTrue(streams[0]["url"].startswith(
-            "https://addon.example/go/pg/"))
-        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], True)
+            "https://addon.example/pg/"))
+        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], False)
         ranked = addon._stream_rank(streams[0])
         mq_rank = addon._stream_rank({"name": "Hindi – [WatchMultQuality]"})
         hc_rank = addon._stream_rank({"name": "Hindi – [HubCloud]"})

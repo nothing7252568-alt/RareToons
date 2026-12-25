@@ -3050,7 +3050,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
         if not (zip_ and mq_stream.is_zipper_url(zip_)):
             continue
         hc_stream.prefetch(zip_)
-        if multi_audio and public_base:
+        if public_base:
             url = (f"{public_base}/{route}/"
                    f"{hc_stream.encode_token(zip_)}.mkv")
         else:
@@ -3068,11 +3068,8 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
             "title": f"{title} — {label} direct stream",
             "description": ddesc,
             "url": url,
-            "behaviorHints": (
-                _proxy_stream_hints(
-                    binge_base, route, f"{prefix}.mkv", series_card)
-                if multi_audio else _direct_stream_hints(
-                    binge_base, route, f"{prefix}.mkv", series_card)),
+            "behaviorHints": _proxy_stream_hints(
+                binge_base, route, f"{prefix}.mkv", series_card),
         })
 
     # Mega files are encrypted; /mg decrypts them on the fly.
@@ -3104,8 +3101,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     if (pg_link and public_base
             and pentagon_stream.is_pentagon_url(pg_link)):
         pg_tok = pentagon_stream.encode_token(pg_link)
-        route = "pg" if multi_audio else "go/pg"
-        url = f"{public_base}/{route}/{pg_tok}.mkv"
+        url = f"{public_base}/pg/{pg_tok}.mkv"
         if url not in seen:
             seen.add(url)
             studio = (dub or row.get("studio") or row.get("provider")
@@ -3120,11 +3116,8 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                           "(PixelDrain, Pentagon, Magnum, Phantom fallback)"),
                 "description": pdesc,
                 "url": url,
-                "behaviorHints": (
-                    _proxy_stream_hints(
-                        binge_base, "pg", f"{prefix}.mkv", series_card)
-                    if multi_audio else _direct_stream_hints(
-                        binge_base, "pg", f"{prefix}.mkv", series_card)),
+                "behaviorHints": _proxy_stream_hints(
+                    binge_base, "pg", f"{prefix}.mkv", series_card),
             })
 
     return out

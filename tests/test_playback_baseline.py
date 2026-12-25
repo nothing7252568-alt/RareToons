@@ -712,18 +712,16 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertTrue(by_name["[HubCloud]"]["url"].startswith(
             "https://addon.example/hc/"))
         self.assertTrue(by_name["[DLBeta]"]["url"].startswith(
-            "https://addon.example/go/dlb/"))
+            "https://addon.example/dlb/"))
         self.assertTrue(by_name["[MediaFire]"]["url"].startswith(
-            "https://addon.example/go/mf/"))
+            "https://addon.example/mf/"))
         self.assertEqual(by_name["[MediaFire]"]["behaviorHints"]
                          ["filename"], "S01E01.mkv")
         self.assertFalse(by_name["[HubCloud]"]["behaviorHints"]
                          ["notWebReady"])
         for label in ("[DLBeta]", "[MediaFire]"):
             self.assertEqual(by_name[label]["behaviorHints"]
-                             ["notWebReady"], True)
-            self.assertTrue(by_name[label]["behaviorHints"]
-                            ["proxyHeaders"]["request"]["User-Agent"])
+                             ["notWebReady"], False)
         mega_cards = [s for s in streams if "[Mega]" in s["name"]]
         self.assertTrue(mega_cards[0]["url"].startswith(
             "https://addon.example/mg/"))
