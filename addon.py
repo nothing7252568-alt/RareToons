@@ -3022,7 +3022,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     # HubCloud direct file (same naming/ordering style as MultiQuality).
     if hc_zipper and mq_stream.is_zipper_url(hc_zipper):
         hc_stream.prefetch(hc_zipper)
-        if multi_audio and public_base:
+        if public_base:
             url = (f"{public_base}/hc/"
                    f"{hc_stream.encode_token(hc_zipper)}.mkv")
         else:
@@ -3039,11 +3039,8 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                 "title": f"{title} — HubCloud direct stream",
                 "description": hdesc,
                 "url": url,
-                "behaviorHints": (
-                    _proxy_stream_hints(
-                        binge_base, "hc", f"{prefix}.mkv", series_card)
-                    if multi_audio else _direct_stream_hints(
-                        binge_base, "hc", f"{prefix}.mkv", series_card)),
+                "behaviorHints": _proxy_stream_hints(
+                    binge_base, "hc", f"{prefix}.mkv", series_card),
             })
 
     # DLBeta and MediaFire use the same stable /go/ direct stream format.
@@ -6007,7 +6004,7 @@ def _index_refresh_status():
 # episodes_index.jsonl, and runtime caches are invalidated so listings and
 # playback use the new links immediately.
 LINK_HEAL_ENABLED = _env_flag("LINK_HEAL_ENABLED", True)
-LINK_HEAL_INTERVAL = max(_env_int("LINK_HEAL_INTERVAL", 10 * 60), 60)
+LINK_HEAL_INTERVAL = max(_env_int("LINK_HEAL_INTERVAL", 30 * 60), 60)
 LINK_HEAL_WORKERS = max(_env_int("LINK_HEAL_WORKERS", 6), 1)
 LINK_HEAL_START_DELAY = max(_env_int("LINK_HEAL_START_DELAY", 60), 0)
 _INDEX_RUN_LOCK = threading.Lock()
