@@ -272,7 +272,10 @@ class PlaybackBaselineTests(unittest.TestCase):
         }
         with patch.object(addon.mq_stream, "prefetch"), \
              patch.object(addon.hc_stream, "prefetch"), \
-             patch.object(addon.hc_stream, "start_direct"):
+             patch.object(addon.hc_stream, "start_direct"), \
+             patch.object(addon.hc_stream, "resolve_direct",
+                         return_value=("https://cdn.example/hubcloud.mkv",
+                                       "S01E01.mkv")):
             streams = addon.resolve_one(
                 row, "https://addon.example", time.time() + 10)
         self.assertEqual(len(streams), 2)
@@ -280,10 +283,8 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertIn("[WatchMultQuality]", ranked[0]["name"])
         self.assertTrue(ranked[0]["url"].startswith("https://addon.example/mq/"))
         self.assertIn("[HubCloud]", ranked[1]["name"])
-        self.assertTrue(ranked[1]["url"].startswith(
-            "https://addon.example/hc/"))
-        self.assertTrue(ranked[1]["url"].endswith(".mkv"))
-        self.assertFalse(ranked[1]["behaviorHints"]["notWebReady"])
+        self.assertEqual(ranked[1]["url"], "https://cdn.example/hubcloud.mkv")
+        self.assertTrue(ranked[1]["behaviorHints"]["notWebReady"])
         self.assertTrue(ranked[1]["behaviorHints"]["isBingeable"])
         self.assertEqual(ranked[1]["behaviorHints"]["filename"],
                          "S01E01.mkv")
@@ -297,14 +298,16 @@ class PlaybackBaselineTests(unittest.TestCase):
             "dub": "", "mq": None, "hc": hc_zip,
         }
         with patch.object(addon.hc_stream, "prefetch"), \
-             patch.object(addon.hc_stream, "start_direct"):
+             patch.object(addon.hc_stream, "start_direct"), \
+             patch.object(addon.hc_stream, "resolve_direct",
+                         return_value=("https://cdn.example/hubcloud.mkv",
+                                       "hubcloud.mkv")):
             streams = addon.resolve_one(
                 row, "https://addon.example", time.time() + 10)
         self.assertEqual(len(streams), 1)
         self.assertIn("[HubCloud]", streams[0]["name"])
-        self.assertTrue(streams[0]["url"].startswith(
-            "https://addon.example/hc/"))
-        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], False)
+        self.assertEqual(streams[0]["url"], "https://cdn.example/hubcloud.mkv")
+        self.assertEqual(streams[0]["behaviorHints"]["notWebReady"], True)
 
     def test_go_route_redirects_to_fresh_direct_url(self):
         class FakeHandler:
@@ -700,6 +703,10 @@ class PlaybackBaselineTests(unittest.TestCase):
         with patch.object(addon.mq_stream, "prefetch"), \
              patch.object(addon.hc_stream, "prefetch"), \
              patch.object(addon.hc_stream, "start_direct"), \
+             patch.object(addon.hc_stream, "resolve_direct",
+                         side_effect=[("https://cdn.example/hc.mkv", "hc.mkv"),
+                                      ("https://cdn.example/dlb.mkv", "dlb.mkv"),
+                                      ("https://cdn.example/mf.mkv", "mf.mkv")]), \
              patch.object(addon.mega_stream, "prefetch"):
             streams = addon.resolve_one(
                 cards_row, "https://addon.example", time.time() + 10)
@@ -709,19 +716,19 @@ class PlaybackBaselineTests(unittest.TestCase):
         self.assertTrue(any("[MediaFire]" in n for n in names))
         self.assertTrue(any("[Mega]" in n for n in names))
         by_name = {s["name"].split(" – ")[-1]: s for s in streams}
-        self.assertTrue(by_name["[HubCloud]"]["url"].startswith(
-            "https://addon.example/hc/"))
-        self.assertTrue(by_name["[DLBeta]"]["url"].startswith(
-            "https://addon.example/dlb/"))
-        self.assertTrue(by_name["[MediaFire]"]["url"].startswith(
-            "https://addon.example/mf/"))
+        self.assertEqual(by_name["[HubCloud]"]["url"],
+                         "https://cdn.example/hc.mkv")
+        self.assertEqual(by_name["[DLBeta]"]["url"],
+                         "https://cdn.example/dlb.mkv")
+        self.assertEqual(by_name["[MediaFire]"]["url"],
+                         "https://cdn.example/mf.mkv")
         self.assertEqual(by_name["[MediaFire]"]["behaviorHints"]
-                         ["filename"], "S01E01.mkv")
-        self.assertFalse(by_name["[HubCloud]"]["behaviorHints"]
-                         ["notWebReady"])
+                         ["filename"], "mf.mkv")
+        self.assertTrue(by_name["[HubCloud]"]["behaviorHints"]
+                        ["notWebReady"])
         for label in ("[DLBeta]", "[MediaFire]"):
             self.assertEqual(by_name[label]["behaviorHints"]
-                             ["notWebReady"], False)
+                             ["notWebReady"], True)
         mega_cards = [s for s in streams if "[Mega]" in s["name"]]
         self.assertTrue(mega_cards[0]["url"].startswith(
             "https://addon.example/mg/"))

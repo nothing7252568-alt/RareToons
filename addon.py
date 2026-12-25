@@ -3022,11 +3022,28 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     # HubCloud direct file (same naming/ordering style as MultiQuality).
     if hc_zipper and mq_stream.is_zipper_url(hc_zipper):
         hc_stream.prefetch(hc_zipper)
-        if public_base:
-            url = (f"{public_base}/hc/"
-                   f"{hc_stream.encode_token(hc_zipper)}.mkv")
+        hc_stream.start_direct(hc_zipper)
+        direct_url, direct_name = hc_stream.resolve_direct(
+            hc_zipper, deadline=min(deadline, time.time() + GO_BUDGET),
+            max_age=DIRECT_URL_MAX_AGE)
+        if direct_url:
+            url = direct_url
+            filename = direct_name or f"{prefix}.mkv"
+            hints = {
+                "notWebReady": True,
+                "isBingeable": bool(series_card),
+                "bingeGroup": f"{binge_base}|hc",
+                "proxyHeaders": {"request": {"User-Agent": UA}},
+                "filename": filename,
+            }
         else:
-            url = _go_stream_url(public_base, "hc", hc_zipper)
+            if public_base:
+                url = (f"{public_base}/hc/"
+                       f"{hc_stream.encode_token(hc_zipper)}.mkv")
+            else:
+                url = _go_stream_url(public_base, "hc", hc_zipper)
+            hints = _proxy_stream_hints(
+                binge_base, "hc", f"{prefix}.mkv", series_card)
         if url and url not in seen:
             seen.add(url)
             studio = dub or row.get("studio") or row.get("provider") or _ADDON_DISPLAY
@@ -3039,8 +3056,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                 "title": f"{title} — HubCloud direct stream",
                 "description": hdesc,
                 "url": url,
-                "behaviorHints": _proxy_stream_hints(
-                    binge_base, "hc", f"{prefix}.mkv", series_card),
+                "behaviorHints": hints,
             })
 
     # DLBeta and MediaFire use the same stable /go/ direct stream format.
@@ -3050,11 +3066,28 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
         if not (zip_ and mq_stream.is_zipper_url(zip_)):
             continue
         hc_stream.prefetch(zip_)
-        if public_base:
-            url = (f"{public_base}/{route}/"
-                   f"{hc_stream.encode_token(zip_)}.mkv")
+        hc_stream.start_direct(zip_)
+        direct_url, direct_name = hc_stream.resolve_direct(
+            zip_, deadline=min(deadline, time.time() + GO_BUDGET),
+            max_age=DIRECT_URL_MAX_AGE)
+        if direct_url:
+            url = direct_url
+            filename = direct_name or f"{prefix}.mkv"
+            hints = {
+                "notWebReady": True,
+                "isBingeable": bool(series_card),
+                "bingeGroup": f"{binge_base}|{route}",
+                "proxyHeaders": {"request": {"User-Agent": UA}},
+                "filename": filename,
+            }
         else:
-            url = _go_stream_url(public_base, route, zip_)
+            if public_base:
+                url = (f"{public_base}/{route}/"
+                       f"{hc_stream.encode_token(zip_)}.mkv")
+            else:
+                url = _go_stream_url(public_base, route, zip_)
+            hints = _proxy_stream_hints(
+                binge_base, route, f"{prefix}.mkv", series_card)
         if not url or url in seen:
             continue
         seen.add(url)
@@ -3068,8 +3101,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
             "title": f"{title} — {label} direct stream",
             "description": ddesc,
             "url": url,
-            "behaviorHints": _proxy_stream_hints(
-                binge_base, route, f"{prefix}.mkv", series_card),
+            "behaviorHints": hints,
         })
 
     # Mega files are encrypted; /mg decrypts them on the fly.
@@ -3098,11 +3130,28 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     pg_link = _live_alias((row.get("pg") or "").strip())
     if pg_link and pentagon_stream.is_pentagon_url(pg_link):
         pentagon_stream.prefetch(pg_link)
-    if (pg_link and public_base
-            and pentagon_stream.is_pentagon_url(pg_link)):
-        pg_tok = pentagon_stream.encode_token(pg_link)
-        url = f"{public_base}/pg/{pg_tok}.mkv"
-        if url not in seen:
+    if (pg_link and pentagon_stream.is_pentagon_url(pg_link)):
+        direct_url, direct_name = pentagon_stream.resolve(
+            pg_link, deadline=min(deadline, time.time() + GO_BUDGET))
+        if direct_url:
+            url = direct_url
+            filename = direct_name or f"{prefix}.mkv"
+            hints = {
+                "notWebReady": True,
+                "isBingeable": bool(series_card),
+                "bingeGroup": f"{binge_base}|pg",
+                "proxyHeaders": {"request": {"User-Agent": UA}},
+                "filename": filename,
+            }
+        else:
+            if public_base:
+                pg_tok = pentagon_stream.encode_token(pg_link)
+                url = f"{public_base}/pg/{pg_tok}.mkv"
+            else:
+                url = ""
+            hints = _proxy_stream_hints(
+                binge_base, "pg", f"{prefix}.mkv", series_card)
+        if url and url not in seen:
             seen.add(url)
             studio = (dub or row.get("studio") or row.get("provider")
                       or _ADDON_DISPLAY)
@@ -3116,8 +3165,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                           "(PixelDrain, Pentagon, Magnum, Phantom fallback)"),
                 "description": pdesc,
                 "url": url,
-                "behaviorHints": _proxy_stream_hints(
-                    binge_base, "pg", f"{prefix}.mkv", series_card),
+                "behaviorHints": hints,
             })
 
     return out
