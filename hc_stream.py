@@ -293,6 +293,10 @@ def _media_candidates(html, base_url=""):
         if ("telegram" in label.lower() or "t.me/" in low
                 or "hubcloud.mov/tg" in low):
             return
+        # ZIP archives are not playable media; skip them so the real video
+        # (usually Pixeldrain) is chosen instead.
+        if low.endswith(".zip") or ".zip?" in low or ".zip/" in low:
+            return
         # HubCloud intermediate pages (10Gbps / TBOX) are not direct media:
         # TBOX is a ZIP archive and the 10Gbps page needs a JS/API flow.
         if "hubcloud" in host or "gamerxyt" in host:
@@ -587,7 +591,9 @@ def _probe_direct_url(url):
     try:
         resp = _hc_stream_get(url, _stream_headers(url, "bytes=0-1023"))
         ctype = (resp.headers.get("Content-Type") or "").lower()
-        if "text/html" in ctype:
+        if "text/html" in ctype or "zip" in ctype:
+            return False
+        if url.lower().endswith(".zip") or ".zip?" in url.lower():
             return False
         if resp.status_code == 200:
             return bool(resp.headers.get("Content-Length")
@@ -1042,8 +1048,13 @@ def serve(handler, zipper, deadline=None):
                     _close_hc_response(upstream)
                     upstream = None
                     continue
-                if "text/html" in ctype:
-                    reasons.append(f"html {urlparse(url).hostname}")
+                if "text/html" in ctype or "zip" in ctype:
+                    reasons.append(f"{'zip' if 'zip' in ctype else 'html'} {urlparse(url).hostname}")
+                    _close_hc_response(upstream)
+                    upstream = None
+                    continue
+                if url.lower().endswith(".zip") or ".zip?" in url.lower():
+                    reasons.append(f"zip {urlparse(url).hostname}")
                     _close_hc_response(upstream)
                     upstream = None
                     continue
