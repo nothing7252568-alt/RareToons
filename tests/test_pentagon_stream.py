@@ -162,6 +162,114 @@ class PentagonStreamTests(unittest.TestCase):
         self.assertLess(ranked, dlb_rank)
         self.assertLess(ranked, mg_rank)
 
+    def test_rate_limit_retries_same_server_before_fallback(self):
+        good = "https://m.example/rate-healed.mkv"
+
+        class FlakySession(_Session):
+            def __init__(self):
+                super().__init__(
+                    server_replies={},
+                    probe_replies={good: {
+                        "status_code": 206,
+                        "headers": {"Content-Type": "video/mp4"},
+                    }})
+                self.hits = 0
+
+            def post(self, url, json=None, headers=None, timeout=None):
+                srv = (json or {}).get("srv")
+                self.posted.append(srv)
+                self.hits += 1
+                if self.hits == 1:
+                    return _Resp(status_code=429, data={
+                        "ok": False,
+                        "error": "Too many download requests. Please wait "
+                                 "a few seconds.",
+                    })
+                return _Resp(data={"ok": True, "url": good})
+
+        session = FlakySession()
+        with patch.object(pentagon_stream, "MIN_API_INTERVAL", 0), \
+             patch.object(pentagon_stream, "RATE_LIMIT_WAIT", 0), \
+             patch.object(pentagon_stream.requests, "Session",
+                          return_value=session):
+            url, _ = pentagon_stream._resolve_job(
+                PENTA_URL, time.time() + 20)
+        self.assertEqual(url, good)
+        self.assertEqual(session.posted, ["gofile", "gofile"])
+
+    def test_go_pg_heals_dead_link_and_redirects_fresh_one(self):
+        fresh = "https://animetoonhindi.com/pentagon/?url=pentaFRESH123"
+
+        class Handler:
+            def __init__(self):
+                self.status = None
+                self.sent = {}
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, name, value):
+                self.sent[name] = value
+
+            def end_headers(self):
+                pass
+
+            def _send(self, obj, code=200):
+                self.status = code
+
+        h = Handler()
+        with patch.object(addon, "_live_alias", side_effect=lambda x: x), \
+             patch.object(addon.pentagon_stream, "resolve",
+                          side_effect=[("", ""),
+                                       ("https://cdn.example/new.mkv",
+                                        "new.mkv")]), \
+             patch.object(addon.pentagon_stream, "serve",
+                          return_value=False), \
+             patch.object(addon, "_heal_zipper_bounded",
+                          return_value=fresh) as heal:
+            addon.serve_pentagon_go(h, PENTA_URL)
+        self.assertEqual(h.status, 302)
+        self.assertEqual(h.sent["Location"],
+                         "https://cdn.example/new.mkv")
+        heal.assert_called_once()
+
+        h2 = Handler()
+        with patch.object(addon, "_live_alias", side_effect=lambda x: x), \
+             patch.object(addon.pentagon_stream, "resolve",
+                          return_value=("", "")), \
+             patch.object(addon.pentagon_stream, "serve",
+                          return_value=False), \
+             patch.object(addon, "_heal_zipper_bounded",
+                          return_value=None):
+            addon.serve_pentagon_go(h2, PENTA_URL)
+        self.assertEqual(h2.status, 502)
+
+    def test_live_link_healing_covers_pg_and_auto_refresh_keeps_pg(self):
+        from live_links import LiveLinks
+        import refresh_index
+
+        old = PENTA_URL
+        fresh = "https://animetoonhindi.com/pentagon/?url=pentaNEWCODE"
+        old_row = {"show": "Test Show", "hub_url":
+                   "https://www.rareanimes.foo/test-show/", "season": 1,
+                   "episode": 1, "ep_title": "Pilot", "lang": "Hindi",
+                   "dub": "", "pg": old}
+        fresh_row = dict(old_row, pg=fresh)
+        live = LiveLinks(
+            fetch_html=lambda url: "<html></html>",
+            parse_rows=lambda *a: [fresh_row],
+            identity_of=addon._live_identity)
+        live.register([old_row], [old_row])
+        self.assertEqual(live.refresh(old), fresh)
+
+        self.assertIn("pg", parse_hubs.PROVIDER_FIELDS)
+        self.assertEqual(refresh_index.PARSER_VERSION,
+                         parse_hubs.PARSER_VERSION)
+        kept = refresh_index.retained_index_rows(
+            [fresh_row], set(), [])
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["pg"], fresh)
+
     def test_serve_proxies_range_with_cors(self):
         class Handler:
             def __init__(self):

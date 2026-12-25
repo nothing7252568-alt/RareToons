@@ -8,6 +8,12 @@
   tried.
 - Added `/go/pg/<token>.mkv`: it probes and 302s to the working direct file,
   with the addon proxy as fallback. Parser version is now 10.
+- Pentagon rate-limit healing: API calls are paced, HTTP 429 / "Too many
+  download requests" answers wait and retry instead of marking the link dead,
+  and rate-limited failures are not negative-cached.
+- Live-link healing and the 30-minute link healer now cover `pg` links; a
+  failed `/go/pg` play re-reads the hub page and retries the fresh Pentagon
+  link. Auto-refresh writes new Pentagon streams for new/changed hubs.
 
 ## Unreleased — fix wrong Rurouni Kenshin S1 mapping
 

@@ -76,6 +76,15 @@ def _env_float(key, default):
 RESOLVE_BUDGET = max(4.0, _env_float("PG_RESOLVE_BUDGET", RESOLVE_BUDGET))
 SERVE_BUDGET = max(4.0, _env_float("PG_SERVE_BUDGET", SERVE_BUDGET))
 CACHE_TTL = max(30.0, _env_float("PG_CACHE_TTL", CACHE_TTL))
+# The Pentagon page rate-limits bursts of action=go requests. Space requests
+# and retry 429 / "Too many download requests" answers instead of treating
+# the server as dead.
+MIN_API_INTERVAL = max(0.0, _env_float("PG_MIN_INTERVAL", 1.0))
+RATE_LIMIT_WAIT = max(0.0, _env_float("PG_RATE_LIMIT_WAIT", 3.0))
+_api_lock = threading.Lock()
+_last_api_at = [0.0]
+_rate_limited_until = 0.0
+_RATE_LIMITED = object()
 
 
 # ------------------------------------------------------------- session pool --
@@ -204,20 +213,75 @@ def _page_config(session, pentagon_url, deadline):
     return cfg
 
 
+def _pace_api():
+    if MIN_API_INTERVAL <= 0:
+        return
+    with _api_lock:
+        wait = _last_api_at[0] + MIN_API_INTERVAL - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _last_api_at[0] = time.time()
+
+
+def _post_api(session, url, payload, headers, deadline):
+    """POST to the Pentagon endpoint with rate-limit healing.
+
+    Returns (data, rate_limited). HTTP 429 and the site's JSON
+    "Too many download requests" error are retried after a short cooldown.
+    """
+    global _rate_limited_until
+    limited = False
+    for attempt in range(4):
+        remaining = deadline - time.time()
+        if remaining <= 0.3:
+            return None, limited
+        _pace_api()
+        remaining = deadline - time.time()
+        if remaining <= 0.3:
+            return None, limited
+        try:
+            r = session.post(
+                url, json=payload, headers=headers,
+                timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)))
+        except Exception:
+            return None, limited
+        status = int(getattr(r, "status_code", 200) or 200)
+        data = None
+        try:
+            data = r.json()
+        except Exception:
+            data = None
+        err = str((data or {}).get("error") or "").lower() \
+            if isinstance(data, dict) else ""
+        if status == 429 or "too many" in err or status == 503:
+            limited = True
+            wait = RATE_LIMIT_WAIT * (attempt + 1)
+            _rate_limited_until = time.time() + wait
+            remaining = deadline - time.time()
+            if remaining <= 1.0:
+                return None, True
+            sleep_for = min(wait, max(0.0, remaining - 1.0))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            continue
+        if isinstance(data, dict):
+            return data, limited
+        if status >= 500 and attempt < 2:
+            remaining = deadline - time.time()
+            if remaining > 1.0:
+                time.sleep(min(1.0, remaining - 0.5))
+                continue
+        return None, limited
+    return None, limited or True
+
+
 def _fresh_token(session, cfg, pentagon_url, deadline):
-    remaining = deadline - time.time()
-    if remaining <= 0.3:
-        return None
-    try:
-        r = session.post(
-            cfg["_endpoint"] + "?action=fresh_token",
-            json={"id": cfg.get("code")},
-            headers=_media_headers(pentagon_url,
-                                   {"Content-Type": "application/json"}),
-            timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)))
-        data = r.json()
-    except Exception:
-        return None
+    data, _ = _post_api(
+        session,
+        cfg["_endpoint"] + "?action=fresh_token",
+        {"id": cfg.get("code")},
+        _media_headers(pentagon_url, {"Content-Type": "application/json"}),
+        deadline)
     if (isinstance(data, dict) and data.get("ok") and data.get("ts")
             and data.get("tok")):
         return data["ts"], data["tok"]
@@ -237,27 +301,24 @@ def _request_server_url(session, cfg, pentagon_url, srv, deadline):
         "tok": cfg.get("tok"),
         "cf_token": "",
     }
-    try:
-        r = session.post(
-            cfg["_endpoint"] + "?action=go", json=payload,
-            headers=_media_headers(pentagon_url,
-                                   {"Content-Type": "application/json"}),
-            timeout=max(1.0, min(RESOLVE_TIMEOUT, remaining)))
-        data = r.json()
-    except Exception:
-        return ""
+    data, limited = _post_api(
+        session, cfg["_endpoint"] + "?action=go", payload,
+        _media_headers(pentagon_url, {"Content-Type": "application/json"}),
+        deadline)
     if not isinstance(data, dict):
-        return ""
+        return _RATE_LIMITED if limited else ""
     if not data.get("ok"):
         code = str(data.get("code") or "").lower()
         err = str(data.get("error") or "").lower()
+        if "too many" in err:
+            return _RATE_LIMITED
         if code == "token_expired" or "session expired" in err:
             fresh = _fresh_token(session, cfg, pentagon_url, deadline)
             if fresh:
                 cfg["ts"], cfg["tok"] = fresh
                 return _request_server_url(session, cfg, pentagon_url,
                                            srv, deadline)
-        return ""
+        return _RATE_LIMITED if limited else ""
     url = data.get("url")
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         return ""
@@ -321,6 +382,10 @@ def _resolve_job(pentagon_url, deadline):
                 break
             url = _request_server_url(session, cfg, pentagon_url, srv,
                                       deadline)
+            if url is _RATE_LIMITED:
+                # All four servers share the site's rate limit; stop trying
+                # other servers and let a later play heal the link.
+                break
             if not url:
                 continue
             if _probe(session, url, deadline):
@@ -378,6 +443,9 @@ def resolve(pentagon_url, refresh=False, deadline=None):
             if len(_cache) > 1000:
                 for k in [k for k, v in _cache.items() if v[0] <= now]:
                     _cache.pop(k, None)
+        elif time.time() < _rate_limited_until:
+            # A rate limit is temporary; do not remember the link as dead.
+            _neg_cache.pop(pentagon_url, None)
         else:
             _neg_cache[pentagon_url] = now + NEG_TTL
             if len(_neg_cache) > 2000:

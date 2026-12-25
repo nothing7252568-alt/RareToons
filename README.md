@@ -335,7 +335,8 @@ seconds before Stremio showed anything.
 | `PLAYER_PAGE_TTL` | `3600` | seconds a zipper's redirect URL is remembered |
 | `LIVE_LINK_REFRESH` | `1` | when a stored link is dead ("No file found"), re-read the episode's page on the website and use its current link |
 | `LIVE_HUB_TTL` | `600` | seconds a fetched hub page is reused (one fetch heals every episode of it) |
-| `LINK_HEAL_ENABLED` / `LINK_HEAL_INTERVAL` / `LINK_HEAL_WORKERS` / `LINK_HEAL_START_DELAY` | `1` / `1800` / `6` / `60` | background full-hub link healing: every 30 min new hubs/posters are discovered and changed/expired `mq`/`hc`/`dlb`/`mg`/`mf` links are replaced with fresh ones, then the index reloads |
+| `LINK_HEAL_ENABLED` / `LINK_HEAL_INTERVAL` / `LINK_HEAL_WORKERS` / `LINK_HEAL_START_DELAY` | `1` / `1800` / `6` / `60` | background full-hub link healing: every 30 min new hubs/posters are discovered and changed/expired `mq`/`hc`/`dlb`/`mg`/`mf`/`pg` links are replaced with fresh ones, then the index reloads |
+| `PG_MIN_INTERVAL` / `PG_RATE_LIMIT_WAIT` | `1.0` / `3.0` | spacing and cooldown (seconds) for Pentagon API requests; HTTP 429 / "Too many download requests" is retried instead of marking the link dead |
 | `LIVE_FAIL_TTL` | `300` | seconds before a link / page that could not be healed is retried |
 | `LIVE_ALIAS_TTL` | `21600` | seconds a healed `dead -> fresh` link is trusted before re-checking |
 | `LIVE_MAX_HUBS` | `3` | most hub pages tried per dead link (freshest first) |

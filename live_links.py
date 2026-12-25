@@ -61,7 +61,7 @@ class LiveLinks:
         by_zipper = {}
         for r in all_rows:
             ident = self._identity_of(r)
-            for field in ("mq", "hc", "dlb", "mg", "mf"):
+            for field in ("mq", "hc", "dlb", "mg", "mf", "pg"):
                 z = r.get(field)
                 if z:
                     by_zipper.setdefault(z, []).append({
