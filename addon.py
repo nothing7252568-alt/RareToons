@@ -6331,7 +6331,7 @@ def _link_heal_loop():
 # request host, then RENDER_EXTERNAL_URL or a host learned from earlier traffic.
 # The ping is a plain `requests.get` on its own: it never touches the resolver
 # session pool, the TMDB cache or any stream state.
-ADDON_VERSION = "2.35.2"
+ADDON_VERSION = "2.35.1"
 _START_TS = time.time()
 KEEPALIVE = _env_flag("KEEPALIVE", True)
 # Must stay well under the host's idle limit (15 min on Render free).

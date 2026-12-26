@@ -1,4 +1,4 @@
-## Unreleased — fix Pentagon seeking restarting at 0 seconds (2.35.2)
+## Unreleased — fix Pentagon seeking restarting at 0 seconds
 
 - `/pg/<token>` (Multi Audio Pentagon cards) now uses the same redirect-first
   flow as `/go/pg`: it resolves the working server and 302s the player to the
