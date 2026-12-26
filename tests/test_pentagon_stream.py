@@ -359,7 +359,7 @@ class PentagonStreamTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0]["pg"], fresh)
 
-    def test_multi_audio_cards_use_addon_proxy_routes(self):
+    def test_multi_audio_cards_use_direct_go_routes(self):
         row = {
             "show": "Test Show", "show_key": "test show", "season": 1,
             "episode": 2, "ep_title": "Untouched CR (Multi Audio)",
@@ -367,7 +367,8 @@ class PentagonStreamTests(unittest.TestCase):
             "mq": None,
             "hc": "https://animetoonhindi.com/zipper/?url=multi-hc",
             "dlb": "https://animetoonhindi.com/zipper/?url=multi-dlb",
-            "mg": None, "mf": None, "pg": PENTA_URL,
+            "mg": None, "mf": "https://animetoonhindi.com/zipper/?url=multi-mf",
+            "pg": PENTA_URL,
         }
         with patch.object(addon.hc_stream, "prefetch"), \
              patch.object(addon.hc_stream, "start_direct"):
@@ -375,11 +376,12 @@ class PentagonStreamTests(unittest.TestCase):
                 row, "https://addon.example", time.time() + 10)
         hc = next(s for s in streams if "[HubCloud]" in s["name"])
         dlb = next(s for s in streams if "[DLBeta]" in s["name"])
+        mf = next(s for s in streams if "[MediaFire]" in s["name"])
         pg = next(s for s in streams if "[Pentagon]" in s["name"])
         self.assertTrue(hc["url"].startswith("https://addon.example/go/hc/"))
-        self.assertTrue(dlb["url"].startswith("https://addon.example/dlb/"))
-        self.assertTrue(pg["url"].startswith("https://addon.example/pg/"))
-        self.assertNotIn("/go/", pg["url"])
+        self.assertTrue(dlb["url"].startswith("https://addon.example/go/dlb/"))
+        self.assertTrue(mf["url"].startswith("https://addon.example/go/mf/"))
+        self.assertTrue(pg["url"].startswith("https://addon.example/go/pg/"))
         self.assertFalse(pg["behaviorHints"]["notWebReady"])
 
     def test_serve_resumes_after_upstream_drops(self):

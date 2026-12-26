@@ -2956,13 +2956,6 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     _ep_title = elected_title or row.get("ep_title")
     dub = elected_dub or (row.get("dub") or "").strip()
     title = f"{prefix} • {_ep_title}" if _ep_title else prefix
-    # Multi/Dual Audio releases are large untouched files. Their hosts stall
-    # or reset direct CDN connections after a few seconds, so proxy these
-    # through the addon (warm prefix + resume on upstream disconnect).
-    multi_audio = bool(re.search(
-        r"\b(?:multi|dual)\s*audio\b",
-        f"{lang} {_ep_title or ''} {row.get('ep_title') or ''}", re.I))
-
     def _emit_mq_hls(zipper, lang):
         """In-app adaptive HLS for the site's MultiQuality player.
 
@@ -3056,12 +3049,8 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
             continue
         hc_stream.prefetch(zip_)
         if public_base:
-            if multi_audio:
-                url = (f"{public_base}/{route}/"
-                       f"{hc_stream.encode_token(zip_)}.mkv")
-            else:
-                url = (f"{public_base}/go/{route}/"
-                       f"{hc_stream.encode_token(zip_)}.mkv")
+            url = (f"{public_base}/go/{route}/"
+                   f"{hc_stream.encode_token(zip_)}.mkv")
         else:
             url = _go_stream_url(public_base, route, zip_)
         if not url or url in seen:
@@ -3110,10 +3099,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     if (pg_link and public_base
             and pentagon_stream.is_pentagon_url(pg_link)):
         pg_tok = pentagon_stream.encode_token(pg_link)
-        if multi_audio:
-            url = f"{public_base}/pg/{pg_tok}.mkv"
-        else:
-            url = f"{public_base}/go/pg/{pg_tok}.mkv"
+        url = f"{public_base}/go/pg/{pg_tok}.mkv"
         if url not in seen:
             seen.add(url)
             studio = (dub or row.get("studio") or row.get("provider")
