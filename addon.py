@@ -2858,8 +2858,8 @@ def _go_stream_url(public_base, route, zipper):
             f"{hc_stream.encode_token(zipper)}.mkv")
 
 
-def _redirect_direct(handler, url):
-    handler.send_response(302)
+def _redirect_direct(handler, url, status=302):
+    handler.send_response(status)
     handler.send_header("Location", url)
     handler.send_header("Access-Control-Allow-Origin", "*")
     handler.send_header("Access-Control-Allow-Headers", "*")
@@ -2907,7 +2907,9 @@ def serve_pentagon_go(handler, pg_link, deadline=None):
         return True
     direct_url, _ = pentagon_stream.resolve(pg_link, deadline=deadline)
     if direct_url:
-        return _redirect_direct(handler, direct_url)
+        # 307 (not 302) keeps the player's Range header on the redirect to the
+        # signed CDN URL, so seeks do not restart from byte 0.
+        return _redirect_direct(handler, direct_url, 307)
     if (time.time() < deadline - 0.5
             and pentagon_stream.serve(handler, pg_link, deadline=deadline)):
         return True
@@ -2919,7 +2921,7 @@ def serve_pentagon_go(handler, pg_link, deadline=None):
             fresh = _live_alias(fresh)
             direct_url, _ = pentagon_stream.resolve(fresh, deadline=deadline)
             if direct_url:
-                return _redirect_direct(handler, direct_url)
+                return _redirect_direct(handler, direct_url, 307)
             if (time.time() < deadline - 0.5
                     and pentagon_stream.serve(handler, fresh,
                                               deadline=deadline)):
@@ -5489,7 +5491,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"error": f"{label} stream unavailable"}, 502)
                 return
 
-            # ---- Pentagon direct-file proxy (used for Multi Audio) --------
+            # ---- Pentagon play route (/pg, used for Multi Audio) ----------
+            # Redirect-first like /go/pg: 307 keeps the player's Range header on
+            # the redirect to the signed CDN URL, so seeks do not restart from
+            # byte 0. Hosting caches in front of the addon can answer repeated
+            # range requests for a cached proxy URL with the full 200 body.
             m = re.match(rf"^/pg/({pentagon_stream._B64_RE})"
                          rf"(?:\.[A-Za-z0-9]{{1,5}})?$", path)
             if m:
@@ -5497,14 +5503,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not pg_url:
                     self._send({"error": "bad token"}, 400)
                     return
-                pg_url = _live_alias(pg_url)
-                if not pentagon_stream.serve(self, pg_url):
-                    fresh = _heal_zipper_bounded(pg_url, 2.0)
-                    if (fresh and fresh != pg_url
-                            and pentagon_stream.is_pentagon_url(fresh)
-                            and pentagon_stream.serve(self, fresh)):
-                        return
-                    self._send({"error": "Pentagon stream unavailable"}, 502)
+                deadline = time.time() + max(5.0, GO_TOTAL_BUDGET)
+                serve_pentagon_go(self, pg_url, deadline=deadline)
                 return
 
             # ---- HubCloud / DLBeta / MediaFire direct-file proxy ---------
@@ -6315,7 +6315,7 @@ def _link_heal_loop():
 # request host, then RENDER_EXTERNAL_URL or a host learned from earlier traffic.
 # The ping is a plain `requests.get` on its own: it never touches the resolver
 # session pool, the TMDB cache or any stream state.
-ADDON_VERSION = "2.35.1"
+ADDON_VERSION = "2.35.2"
 _START_TS = time.time()
 KEEPALIVE = _env_flag("KEEPALIVE", True)
 # Must stay well under the host's idle limit (15 min on Render free).

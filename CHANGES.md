@@ -16,6 +16,18 @@
 - Addon proxy streams reconnect at the next byte when an upstream host stalls
   or drops the connection, instead of ending playback after a few seconds.
 
+## Unreleased — fix Pentagon seeking restarting at 0 seconds
+
+- Pentagon streams (both `/go/pg/` and the legacy `/pg/` route) now
+  redirect to the signed CDN URL with HTTP 307, which preserves the
+  player's Range header on the redirect. Seeks no longer restart from
+  byte 0.
+- The BeamUp nginx cache in front of the addon can answer repeated range
+  requests for a cached proxy URL with the full 200 body; redirecting
+  avoids that path.
+- Pentagon direct-URL cache now lasts 30 minutes (signed URLs are valid
+  for about 2 hours).
+
 ## Unreleased — Multi Audio cards use fast direct routes
 
 - Multi Audio / Dual Audio cards for HubCloud, Pentagon, DLBeta and

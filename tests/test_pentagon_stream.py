@@ -317,7 +317,7 @@ class PentagonStreamTests(unittest.TestCase):
              patch.object(addon, "_heal_zipper_bounded",
                           return_value=fresh) as heal:
             addon.serve_pentagon_go(h, PENTA_URL)
-        self.assertEqual(h.status, 302)
+        self.assertEqual(h.status, 307)
         self.assertEqual(h.sent["Location"],
                          "https://cdn.example/new.mkv")
         heal.assert_called_once()
