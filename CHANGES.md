@@ -1,5 +1,11 @@
 ## Unreleased — poster and Pentagon playback fixes
 
+- Pentagon seek requests are now proxied (real 206 + Content-Range) instead of
+  relying on redirect Range preservation; initial opens still redirect fast.
+- Pentagon probe now requires the server to honor byte ranges (206), so only
+  seek-capable servers are selected.
+- Proxy responses send `Vary: Range` to defeat hosting cache mis-hits.
+
 - Poster URLs are no longer rewritten to the current site host, so posters
   load from their original image hosts instead of redirecting.
 - Pentagon streams now redirect with HTTP 302, matching HubCloud, for more

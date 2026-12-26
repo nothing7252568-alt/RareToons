@@ -422,7 +422,7 @@ def _probe_media(session, url, deadline):
                     return ""
                 current = nxt
                 continue
-            if status not in (200, 206):
+            if status not in (206,):
                 return ""
             if not _is_media_ctype(ctype):
                 return ""
@@ -681,6 +681,7 @@ def _send_upstream(handler, upstream, filename, url="", base_headers=None):
         "Access-Control-Expose-Headers",
         "Content-Range, Content-Length, Accept-Ranges")
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Vary", "Range")
     handler.send_header("X-Accel-Buffering", "no")
     handler.send_header("X-Accel-Expires", "0")
     handler.end_headers()
@@ -860,6 +861,7 @@ def _serve_prefix(handler, pentagon_url, rng):
         "Access-Control-Expose-Headers",
         "Content-Range, Content-Length, Accept-Ranges")
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Vary", "Range")
     handler.send_header("X-Accel-Buffering", "no")
     handler.send_header("X-Accel-Expires", "0")
     handler.end_headers()

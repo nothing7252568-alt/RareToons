@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RareToons Stremio addon with Cinemeta + optional TMDB support (v2.35.3)
+RareToons Stremio addon with Cinemeta + optional TMDB support (v2.35.4)
 ================================================
 Indexes streams from rareanimes.foo (+ store.animetoonhindi.com).
 
@@ -2856,6 +2856,7 @@ def _go_stream_url(public_base, route, zipper):
 def _redirect_direct(handler, url, status=302):
     handler.send_response(status)
     handler.send_header("Location", url)
+    handler.send_header("Accept-Ranges", "bytes")
     handler.send_header("Access-Control-Allow-Origin", "*")
     handler.send_header("Access-Control-Allow-Headers", "*")
     handler.send_header(
@@ -2892,7 +2893,14 @@ def serve_direct_go(handler, route, zipper, deadline=None):
 
 
 def serve_pentagon_go(handler, pg_link, deadline=None):
-    """Stable /go/pg play URL: resolve + redirect, proxy fallback, then heal."""
+    """Stable /go/pg play URL.
+
+    Initial opens redirect to the signed CDN URL for fast start and to bypass
+    the hosting cache. Seek requests (Range with a non-zero start) are proxied
+    through the addon so the player receives a real 206 with Content-Range,
+    which keeps seeking reliable even when a player does not carry Range across
+    a redirect.
+    """
     now = time.time()
     if deadline is None:
         deadline = now + max(2.0, GO_TOTAL_BUDGET)
@@ -2900,11 +2908,20 @@ def serve_pentagon_go(handler, pg_link, deadline=None):
     if not pentagon_stream.is_pentagon_url(pg_link):
         handler._send({"error": "bad token"}, 400)
         return True
-    direct_url, _ = pentagon_stream.resolve(pg_link, deadline=deadline)
-    if direct_url:
-        # 302 redirect to the signed CDN URL. This matches the redirect style
-        # used for HubCloud and avoids player-specific handling of 307.
-        return _redirect_direct(handler, direct_url)
+    # Detect a real seek (Range starting beyond byte 0).
+    seek = False
+    try:
+        rng_hdr = (handler.headers.get("Range") or "").strip()
+    except Exception:
+        rng_hdr = ""
+    m = re.match(r"bytes=(\d+)", rng_hdr)
+    if m and int(m.group(1)) > 0:
+        seek = True
+    if not seek:
+        direct_url, _ = pentagon_stream.resolve(pg_link, deadline=deadline)
+        if direct_url:
+            return _redirect_direct(handler, direct_url)
+    # Proxy path (seek, or redirect resolution failed).
     if (time.time() < deadline - 0.5
             and pentagon_stream.serve(handler, pg_link, deadline=deadline)):
         return True
@@ -2914,9 +2931,10 @@ def serve_pentagon_go(handler, pg_link, deadline=None):
         if (fresh and fresh != pg_link
                 and pentagon_stream.is_pentagon_url(fresh)):
             fresh = _live_alias(fresh)
-            direct_url, _ = pentagon_stream.resolve(fresh, deadline=deadline)
-            if direct_url:
-                return _redirect_direct(handler, direct_url)
+            if not seek:
+                direct_url, _ = pentagon_stream.resolve(fresh, deadline=deadline)
+                if direct_url:
+                    return _redirect_direct(handler, direct_url)
             if (time.time() < deadline - 0.5
                     and pentagon_stream.serve(handler, fresh,
                                               deadline=deadline)):
@@ -4964,7 +4982,7 @@ def _diagnose_upstream():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RareToonsAddon/2.35.3"
+    server_version = "RareToonsAddon/2.35.4"
     protocol_version = "HTTP/1.1"
 
     def end_headers(self):
@@ -6310,7 +6328,7 @@ def _link_heal_loop():
 # request host, then RENDER_EXTERNAL_URL or a host learned from earlier traffic.
 # The ping is a plain `requests.get` on its own: it never touches the resolver
 # session pool, the TMDB cache or any stream state.
-ADDON_VERSION = "2.35.3"
+ADDON_VERSION = "2.35.4"
 _START_TS = time.time()
 KEEPALIVE = _env_flag("KEEPALIVE", True)
 # Must stay well under the host's idle limit (15 min on Render free).
