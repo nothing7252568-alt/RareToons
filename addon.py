@@ -5507,11 +5507,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"error": f"{label} stream unavailable"}, 502)
                 return
 
-            # ---- Pentagon play route (/pg, used for Multi Audio) ----------
-            # Redirect-first like /go/pg: the player then sends seek ranges
-            # straight to the signed CDN URL. Hosting caches in front of the
-            # addon (BeamUp nginx) can answer repeated range requests for a
-            # cached proxy URL with the full 200 body, which resets seeking.
+            # ---- Pentagon direct-file proxy (used for Multi Audio) --------
             m = re.match(rf"^/pg/({pentagon_stream._B64_RE})"
                          rf"(?:\.[A-Za-z0-9]{{1,5}})?$", path)
             if m:
@@ -5519,8 +5515,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not pg_url:
                     self._send({"error": "bad token"}, 400)
                     return
-                deadline = time.time() + max(5.0, GO_TOTAL_BUDGET)
-                serve_pentagon_go(self, pg_url, deadline=deadline)
+                pg_url = _live_alias(pg_url)
+                if not pentagon_stream.serve(self, pg_url):
+                    fresh = _heal_zipper_bounded(pg_url, 2.0)
+                    if (fresh and fresh != pg_url
+                            and pentagon_stream.is_pentagon_url(fresh)
+                            and pentagon_stream.serve(self, fresh)):
+                        return
+                    self._send({"error": "Pentagon stream unavailable"}, 502)
                 return
 
             # ---- HubCloud / DLBeta / MediaFire direct-file proxy ---------

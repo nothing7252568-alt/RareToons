@@ -1,15 +1,3 @@
-## Unreleased — fix Pentagon seeking restarting at 0 seconds
-
-- `/pg/<token>` (Multi Audio Pentagon cards) now uses the same redirect-first
-  flow as `/go/pg`: it resolves the working server and 302s the player to the
-  signed direct URL, with the proxy only as a fallback. Seek range requests
-  then go to the CDN, which always answers `206` with `Content-Range`.
-- BeamUp's nginx cache in front of the addon could answer repeated range
-  requests for a cached `/pg` URL with the full `200` body, which made the
-  player restart from the start on every seek.
-- Pentagon direct-URL cache now lasts 30 minutes (signed URLs are valid for
-  2 hours), so later seeks do not wait on a fresh resolve.
-
 ## Unreleased — faster Multi Audio open and expired-URL healing
 
 - Pentagon Multi Audio rows now warm their resolved direct URL in the

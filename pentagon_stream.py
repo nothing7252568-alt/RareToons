@@ -35,7 +35,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 RESOLVE_TIMEOUT = 12
 RESOLVE_BUDGET = 10.0
 SERVE_BUDGET = 8.0
-CACHE_TTL = 1800
+CACHE_TTL = 300
 NEG_TTL = 15
 _B64_RE = r"[A-Za-z0-9_\-]+"
 
