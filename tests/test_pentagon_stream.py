@@ -376,7 +376,7 @@ class PentagonStreamTests(unittest.TestCase):
         hc = next(s for s in streams if "[HubCloud]" in s["name"])
         dlb = next(s for s in streams if "[DLBeta]" in s["name"])
         pg = next(s for s in streams if "[Pentagon]" in s["name"])
-        self.assertTrue(hc["url"].startswith("https://addon.example/hc/"))
+        self.assertTrue(hc["url"].startswith("https://addon.example/go/hc/"))
         self.assertTrue(dlb["url"].startswith("https://addon.example/dlb/"))
         self.assertTrue(pg["url"].startswith("https://addon.example/pg/"))
         self.assertNotIn("/go/", pg["url"])

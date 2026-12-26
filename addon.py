@@ -3028,12 +3028,8 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
     if hc_zipper and mq_stream.is_zipper_url(hc_zipper):
         hc_stream.prefetch(hc_zipper)
         if public_base:
-            if multi_audio:
-                url = (f"{public_base}/hc/"
-                       f"{hc_stream.encode_token(hc_zipper)}.mkv")
-            else:
-                url = (f"{public_base}/go/hc/"
-                       f"{hc_stream.encode_token(hc_zipper)}.mkv")
+            url = (f"{public_base}/go/hc/"
+                   f"{hc_stream.encode_token(hc_zipper)}.mkv")
         else:
             url = _go_stream_url(public_base, "hc", hc_zipper)
         if url and url not in seen:

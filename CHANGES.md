@@ -16,6 +16,12 @@
 - Addon proxy streams reconnect at the next byte when an upstream host stalls
   or drops the connection, instead of ending playback after a few seconds.
 
+## Unreleased — HubCloud Multi Audio uses fast direct route
+
+- HubCloud cards for Multi Audio / Dual Audio rows now use the same
+  fast direct-first route (`/go/hc/`) as normal rows. The addon proxy
+  stays as the fallback.
+
 ## Unreleased — Pentagon download server order: Pentagon first
 
 - Pentagon direct links now try Pentagon first, then Magnum (`gofile`),
