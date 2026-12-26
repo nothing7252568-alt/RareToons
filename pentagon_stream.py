@@ -6,9 +6,9 @@ Hub pages carry ``https://animetoonhindi.com/pentagon/?url=<code>`` links.
 Each Pentagon page lists six download servers. Only four are supported, in
 this fallback order:
 
-    1. PixelDrain  (page label "PixelDrain",  API srv="pixeldrain")
-    2. Pentagon    (page label "Pentagon",    API srv="pentagon")
-    3. Magnum      (page label "Magnum",      API srv="gofile")
+    1. Pentagon    (page label "Pentagon",    API srv="pentagon")
+    2. Magnum      (page label "Magnum",      API srv="gofile")
+    3. PixelDrain  (page label "PixelDrain",  API srv="pixeldrain")
     4. Phantom     (page label "Phantom",     API srv="buzzheavier")
 
 Telegram and VikingFile are never used. A server is accepted only after a
@@ -39,8 +39,8 @@ CACHE_TTL = 300
 NEG_TTL = 15
 _B64_RE = r"[A-Za-z0-9_\-]+"
 
-# Page labels/API server order: PixelDrain -> Pentagon -> Magnum -> Phantom.
-SERVERS = ("pixeldrain", "pentagon", "gofile", "buzzheavier")
+# Page labels/API server order: Pentagon -> Magnum -> PixelDrain -> Phantom.
+SERVERS = ("pentagon", "gofile", "pixeldrain", "buzzheavier")
 SERVER_NAMES = {
     "gofile": "Magnum",
     "pixeldrain": "PixelDrain",
@@ -456,7 +456,7 @@ def _resolve_job(pentagon_url, deadline):
                           str(cfg.get("title") or "")).strip()
         if filename.lower().endswith((".zip", ".rar")):
             return "", ""
-        # PixelDrain -> Pentagon -> Magnum -> Phantom. Only these four.
+        # Pentagon -> Magnum -> PixelDrain -> Phantom. Only these four.
         for srv in SERVERS:
             if time.time() >= deadline - 0.3:
                 break

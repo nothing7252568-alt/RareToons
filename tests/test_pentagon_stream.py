@@ -105,9 +105,9 @@ class PentagonStreamTests(unittest.TestCase):
         html_url = "https://p2.example/file.mkv"
         session = _Session(
             server_replies={
-                "pixeldrain": {"data": {"ok": True, "url": html_url}},
-                "pentagon": {"data": {"ok": True, "url": good}},
+                "pentagon": {"data": {"ok": True, "url": html_url}},
                 "gofile": {"data": {"ok": True, "url": good}},
+                "pixeldrain": {"data": {"ok": True, "url": good}},
                 "buzzheavier": {"data": {"ok": True, "url": good}},
             },
             probe_replies={
@@ -122,17 +122,19 @@ class PentagonStreamTests(unittest.TestCase):
                 PENTA_URL, time.time() + 20)
         self.assertEqual(url, good)
         self.assertEqual(filename, "Test Episode.mkv")
-        self.assertEqual(session.posted, ["pixeldrain", "pentagon"])
+        self.assertEqual(session.posted, ["pentagon", "gofile"])
+        self.assertEqual(pentagon_stream.SERVERS,
+                         ("pentagon", "gofile", "pixeldrain", "buzzheavier"))
         self.assertNotIn("telegram", session.posted)
         self.assertNotIn("vikingfile", session.posted)
 
-    def test_resolve_prefers_pixeldrain_when_it_works(self):
+    def test_resolve_prefers_pentagon_when_it_works(self):
         good = "https://m.example/file.mkv"
         session = _Session(
             server_replies={
-                "pixeldrain": {"data": {"ok": True, "url": good}},
                 "pentagon": {"data": {"ok": True, "url": good}},
                 "gofile": {"data": {"ok": True, "url": good}},
+                "pixeldrain": {"data": {"ok": True, "url": good}},
             },
             probe_replies={
                 good: {"status_code": 206,
@@ -142,7 +144,7 @@ class PentagonStreamTests(unittest.TestCase):
                           return_value=session):
             url, _ = pentagon_stream._resolve_job(PENTA_URL, time.time() + 20)
         self.assertEqual(url, good)
-        self.assertEqual(session.posted, ["pixeldrain"])
+        self.assertEqual(session.posted, ["pentagon"])
 
     def test_addon_emits_pentagon_card(self):
         row = {
@@ -201,14 +203,14 @@ class PentagonStreamTests(unittest.TestCase):
             url, _ = pentagon_stream._resolve_job(
                 PENTA_URL, time.time() + 20)
         self.assertEqual(url, good)
-        self.assertEqual(session.posted, ["pixeldrain", "pixeldrain"])
+        self.assertEqual(session.posted, ["pentagon", "pentagon"])
 
     def test_server_500_falls_back_without_retrying_it(self):
         good = "https://p1.example/fallback.mkv"
         session = _Session(
             server_replies={
-                "pixeldrain": {"status": 500},
-                "pentagon": {"data": {"ok": True, "url": good}},
+                "pentagon": {"status": 500},
+                "gofile": {"data": {"ok": True, "url": good}},
             },
             probe_replies={
                 good: {"status_code": 206,
@@ -220,15 +222,15 @@ class PentagonStreamTests(unittest.TestCase):
             url, _ = pentagon_stream._resolve_job(
                 PENTA_URL, time.time() + 20)
         self.assertEqual(url, good)
-        self.assertEqual(session.posted, ["pixeldrain", "pentagon"])
+        self.assertEqual(session.posted, ["pentagon", "gofile"])
 
     def test_failed_server_is_skipped_during_cooldown(self):
         first_good = "https://p1.example/first.mkv"
         second_good = "https://p2.example/second.mkv"
         first = _Session(
             server_replies={
-                "pixeldrain": {"status": 500},
-                "pentagon": {"data": {"ok": True, "url": first_good}},
+                "pentagon": {"status": 500},
+                "gofile": {"data": {"ok": True, "url": first_good}},
             },
             probe_replies={
                 first_good: {"status_code": 206,
@@ -236,9 +238,9 @@ class PentagonStreamTests(unittest.TestCase):
             })
         second = _Session(
             server_replies={
+                "gofile": {"data": {"ok": True, "url": second_good}},
                 "pixeldrain": {"data": {"ok": True, "url": "https://m.example/x.mkv"}},
                 "pentagon": {"data": {"ok": True, "url": second_good}},
-                "gofile": {"data": {"ok": True, "url": second_good}},
             },
             probe_replies={
                 second_good: {"status_code": 206,
@@ -255,8 +257,8 @@ class PentagonStreamTests(unittest.TestCase):
                 other_url, time.time() + 20)
         self.assertEqual(url1, first_good)
         self.assertEqual(url2, second_good)
-        self.assertEqual(first.posted, ["pixeldrain", "pentagon"])
-        self.assertEqual(second.posted, ["pentagon"])
+        self.assertEqual(first.posted, ["pentagon", "gofile"])
+        self.assertEqual(second.posted, ["gofile"])
 
     def test_pixeldrain_page_redirect_rewrites_to_api_file(self):
         wrapper = "https://rt.example/pixeltoken"
@@ -266,6 +268,7 @@ class PentagonStreamTests(unittest.TestCase):
             server_replies={
                 "pixeldrain": {"data": {"ok": True, "url": wrapper}},
                 "pentagon": {"status": 500},
+                "gofile": {"status": 500},
             },
             probe_replies={
                 wrapper: {"status_code": 302,
@@ -280,7 +283,8 @@ class PentagonStreamTests(unittest.TestCase):
                 PENTA_URL, time.time() + 20)
         self.assertEqual(url, api)
         self.assertEqual(filename, "Test Episode.mkv")
-        self.assertEqual(session.posted, ["pixeldrain"])
+        self.assertEqual(session.posted,
+                         ["pentagon", "gofile", "pixeldrain"])
 
     def test_go_pg_heals_dead_link_and_redirects_fresh_one(self):
         fresh = "https://animetoonhindi.com/pentagon/?url=pentaFRESH123"

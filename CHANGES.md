@@ -16,6 +16,12 @@
 - Addon proxy streams reconnect at the next byte when an upstream host stalls
   or drops the connection, instead of ending playback after a few seconds.
 
+## Unreleased — Pentagon download server order: Pentagon first
+
+- Pentagon direct links now try Pentagon first, then Magnum (`gofile`),
+  then PixelDrain, then Phantom (`buzzheavier`). Telegram and VikingFile
+  are still skipped.
+
 ## Unreleased — add Pentagon streams (4 download servers)
 
 - Hub pages now index `animetoonhindi.com/pentagon/?url=...` links as a new

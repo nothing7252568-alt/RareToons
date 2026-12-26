@@ -3107,7 +3107,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
                     binge_base, "mg", f"{prefix}.mkv", series_card),
             })
 
-    # Pentagon direct stream: PixelDrain -> Pentagon -> Magnum -> Phantom.
+    # Pentagon direct stream: Pentagon -> Magnum -> PixelDrain -> Phantom.
     pg_link = _live_alias((row.get("pg") or "").strip())
     if pg_link and pentagon_stream.is_pentagon_url(pg_link):
         pentagon_stream.prefetch(pg_link)
@@ -3129,7 +3129,7 @@ def resolve_one(row, public_base=None, deadline=None, budget=None):
             out.append({
                 "name": name,
                 "title": (f"{title} — Pentagon direct stream "
-                          "(PixelDrain, Pentagon, Magnum, Phantom fallback)"),
+                          "(Pentagon, Magnum, PixelDrain, Phantom fallback)"),
                 "description": pdesc,
                 "url": url,
                 "behaviorHints": _proxy_stream_hints(
@@ -5464,7 +5464,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = path.rstrip("/") or "/"
 
-            # ---- Pentagon direct route (/go/pg): try PixelDrain -> Pentagon
+            # ---- Pentagon direct route (/go/pg): try Pentagon -> Magnum
             # -> Magnum -> Phantom, redirect to the working file, proxy as
             # fallback ------------------------------------------------------
             m = re.match(
