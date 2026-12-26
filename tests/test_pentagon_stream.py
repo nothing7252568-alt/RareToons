@@ -329,6 +329,37 @@ class PentagonStreamTests(unittest.TestCase):
             addon.serve_pentagon_go(h2, PENTA_URL)
         self.assertEqual(h2.status, 502)
 
+    def test_pg_range_requests_redirect_to_direct_url_not_proxy(self):
+        class Handler:
+            def __init__(self):
+                self.headers = {"Range": "bytes=1000-2000"}
+                self.status = None
+                self.sent = {}
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, name, value):
+                self.sent[name] = value
+
+            def end_headers(self):
+                pass
+
+            def _send(self, obj, code=200):
+                self.status = code
+
+        h = Handler()
+        with patch.object(addon, "_live_alias", side_effect=lambda x: x), \
+             patch.object(addon.pentagon_stream, "resolve",
+                          return_value=("https://cdn.example/file.mkv",
+                                        "file.mkv")), \
+             patch.object(addon.pentagon_stream, "serve") as proxy:
+            addon.serve_pentagon_go(h, PENTA_URL)
+        self.assertEqual(h.status, 302)
+        self.assertEqual(h.sent["Location"],
+                         "https://cdn.example/file.mkv")
+        proxy.assert_not_called()
+
     def test_live_link_healing_covers_pg_and_auto_refresh_keeps_pg(self):
         from live_links import LiveLinks
         import refresh_index
