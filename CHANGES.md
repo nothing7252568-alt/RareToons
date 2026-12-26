@@ -1,3 +1,12 @@
+## Unreleased — poster and Pentagon playback fixes
+
+- Poster URLs are no longer rewritten to the current site host, so posters
+  load from their original image hosts instead of redirecting.
+- Pentagon streams now redirect with HTTP 302, matching HubCloud, for more
+  reliable seeking in players.
+- Pentagon direct-URL cache clearing also clears in-flight waiters, avoiding
+  long stalls after a failed resolve.
+
 ## Unreleased — faster Multi Audio open and expired-URL healing
 
 - Pentagon Multi Audio rows now warm their resolved direct URL in the

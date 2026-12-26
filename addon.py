@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RareToons Stremio addon with Cinemeta + optional TMDB support (v2.35.1)
+RareToons Stremio addon with Cinemeta + optional TMDB support (v2.35.3)
 ================================================
 Indexes streams from rareanimes.foo (+ store.animetoonhindi.com).
 
@@ -115,7 +115,7 @@ import mq_stream  # noqa: E402
 import pentagon_stream  # noqa: E402
 from hub_dedupe import prune_superseded_rows  # noqa: E402
 from live_links import LiveLinks  # noqa: E402
-from site_config import SITE_ROOT, is_rare_site_host, canonical_site_url  # noqa: E402
+from site_config import SITE_ROOT, is_rare_site_host  # noqa: E402
 from durable_store import (  # noqa: E402
     is_configured as _durable_store_enabled,
     restore_startup_files,
@@ -860,12 +860,7 @@ POSTERS_FILE = ROOT / "posters.json"
 def _load_poster_data():
     try:
         value = json.loads(POSTERS_FILE.read_text(encoding="utf-8"))
-        if not isinstance(value, dict):
-            return {}
-        # Canonicalise legacy poster hosts (.mov/.fans/...) to the current
-        # host so posters are not lost when an old mirror is down.
-        return {k: canonical_site_url(v) if isinstance(v, str) else v
-                for k, v in value.items()}
+        return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -2907,9 +2902,9 @@ def serve_pentagon_go(handler, pg_link, deadline=None):
         return True
     direct_url, _ = pentagon_stream.resolve(pg_link, deadline=deadline)
     if direct_url:
-        # 307 (not 302) keeps the player's Range header on the redirect to the
-        # signed CDN URL, so seeks do not restart from byte 0.
-        return _redirect_direct(handler, direct_url, 307)
+        # 302 redirect to the signed CDN URL. This matches the redirect style
+        # used for HubCloud and avoids player-specific handling of 307.
+        return _redirect_direct(handler, direct_url)
     if (time.time() < deadline - 0.5
             and pentagon_stream.serve(handler, pg_link, deadline=deadline)):
         return True
@@ -2921,7 +2916,7 @@ def serve_pentagon_go(handler, pg_link, deadline=None):
             fresh = _live_alias(fresh)
             direct_url, _ = pentagon_stream.resolve(fresh, deadline=deadline)
             if direct_url:
-                return _redirect_direct(handler, direct_url, 307)
+                return _redirect_direct(handler, direct_url)
             if (time.time() < deadline - 0.5
                     and pentagon_stream.serve(handler, fresh,
                                               deadline=deadline)):
@@ -4969,7 +4964,7 @@ def _diagnose_upstream():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RareToonsAddon/2.35.1"
+    server_version = "RareToonsAddon/2.35.3"
     protocol_version = "HTTP/1.1"
 
     def end_headers(self):
@@ -6315,7 +6310,7 @@ def _link_heal_loop():
 # request host, then RENDER_EXTERNAL_URL or a host learned from earlier traffic.
 # The ping is a plain `requests.get` on its own: it never touches the resolver
 # session pool, the TMDB cache or any stream state.
-ADDON_VERSION = "2.35.2"
+ADDON_VERSION = "2.35.3"
 _START_TS = time.time()
 KEEPALIVE = _env_flag("KEEPALIVE", True)
 # Must stay well under the host's idle limit (15 min on Render free).

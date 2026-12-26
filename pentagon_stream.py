@@ -546,6 +546,12 @@ def clear_cache():
     with _lock:
         _cache.clear()
         _neg_cache.clear()
+        for ev in _inflight.values():
+            try:
+                ev.set()
+            except Exception:
+                pass
+        _inflight.clear()
     with _server_lock:
         _server_cooldown_until.clear()
     with _prefix_lock:
